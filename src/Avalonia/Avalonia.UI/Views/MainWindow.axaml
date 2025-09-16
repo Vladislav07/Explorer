@@ -15,6 +15,29 @@
       <vm:MainViewModel/>
     </Design.DataContext>
 
-    <TextBlock Text="{Binding MainDisk}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition/>
+    </Grid.RowDefinitions>
+    <TextBox Text="{Binding FilePath}"/>
+    <ListBox Grid.Row="1" ItemsSource="{Binding DirectoryAndFiles}"
+             SelectedItem="{Binding SelectedFileEntity}">
+      <Interaction.Behaviors>
+        <EventTriggerBehavior EventName="DoubleTapped">
+          <InvokeCommandAction
+             Command="{Binding OpenCommand}"
+             CommandParameter="{Binding SelectedFileEntity}"/>
+        </EventTriggerBehavior>
+      </Interaction.Behaviors>
+      <ListBox.ItemTemplate>
+        <DataTemplate>
+          <Grid>
+            <TextBlock Text="{Binding Name}"/>
+          </Grid>
+        </DataTemplate>
+      </ListBox.ItemTemplate>
+    </ListBox>
+  </Grid>
 
 </Window>

@@ -2,7 +2,7 @@
 
 namespace Exp.Shared
 {
-    internal class DelegateCommand : ICommand
+    public class DelegateCommand : ICommand
     {
         private Action<object> _open;
         public DelegateCommand(Action<object>open)

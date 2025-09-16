@@ -7,38 +7,38 @@ namespace Exp.Shared
 {
     public class MainViewModel : BaseViewModel
     {
-        public FileEntiesViewModel SelectedFileEntity { get; set; }
-        public ICommand OpenCommand { get; }
-        private void Open(object parameter)
-        {
-            if (parameter is DirectoryViewModel directory)
-            {
-                FilePath = directory.FullName;
-                DirectoryAndFiles.Clear();
-                var directoriaInfo = new DirectoryInfo(FilePath);
-                foreach (var item in directoriaInfo.GetDirectories())
-                {
-                    DirectoryAndFiles.Add(new DirectoryViewModel(item));
-                }
-                foreach (var fileInfo in directoriaInfo.GetFiles())
-                {
-                    DirectoryAndFiles.Add(new FileViewModel(fileInfo));
-                }
-            }
-            }
-        public string FilePath { get; set; }
-  
-        public ObservableCollection<FileEntiesViewModel> DirectoryAndFiles { get; set; } = new ObservableCollection<FileEntiesViewModel>();
-
+ 
+        public ObservableCollection<DirectoriaTabViewModel> DirectoriaItemsTab{ get; set; }
+        public DirectoriaTabViewModel CurrentDirectoria { get; set; } 
+        public DelegateCommand AddItemTab { get;}
         public MainViewModel()
         {
-            OpenCommand = new DelegateCommand(Open);
-            FilePath = Directory.GetCurrentDirectory();
-            foreach (var item in Directory.GetLogicalDrives())
-            {
-                DirectoryAndFiles.Add(new DirectoryViewModel(item));
-            }
+            AddItemTab = new DelegateCommand(OnAddItemCommand);
+            DirectoriaItemsTab = new ObservableCollection<DirectoriaTabViewModel>();
+            AddDirectoriaItemTab(new DirectoriaTabViewModel());
+
         }
 
+        private void OnAddItemCommand(object obj)
+        {
+           AddDirectoriaItemTab(new DirectoriaTabViewModel());
+        }
+
+        private void AddDirectoriaItemTab(DirectoriaTabViewModel viewModel)
+        {
+            viewModel.Closed += ViewModel_Closed;
+            DirectoriaItemsTab.Add(viewModel);
+            CurrentDirectoria = viewModel;
+        }
+
+        private void ViewModel_Closed(object? sender, EventArgs e)
+        {
+           if (sender is DirectoriaTabViewModel vm)
+            {
+                vm.Closed -= ViewModel_Closed;
+                DirectoriaItemsTab.Remove(vm);
+                CurrentDirectoria = DirectoriaItemsTab.FirstOrDefault();
+            }
+        }
     }
 }
