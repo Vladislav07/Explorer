@@ -398,3 +398,17 @@ FodyWeavers.xsd
 *.sln.iml
 
 /bin/
+
+# SolidPilot local databases, logs, local settings and secrets
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.log
+.env
+.env.local
+*.local.json
+secrets.json
+*.secrets.json

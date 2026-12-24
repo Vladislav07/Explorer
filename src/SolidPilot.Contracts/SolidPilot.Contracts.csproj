@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <ProjectGuid>{8E2A6C41-3B7D-4F1A-9C5E-2D6B8A1F3C01}</ProjectGuid>
+    <RootNamespace>SolidPilot.Contracts</RootNamespace>
+    <AssemblyName>SolidPilot.Contracts</AssemblyName>
+  </PropertyGroup>
+
+</Project>

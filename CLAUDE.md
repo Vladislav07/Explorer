@@ -1,232 +1,277 @@
 # SolidPilot — Project Instructions
 
-## 1. Project identity and objective
+## 1. Project identity and immediate objective
 
-SolidPilot is an intelligent engineering platform built around SOLIDWORKS integration. It is not merely a natural-language wrapper around CAD commands. Its long-term direction is to represent engineering objects, geometry, parametric intent, assembly relationships, mechanisms, and reconstruction workflows in structured, verifiable forms.
+SolidPilot is an intelligent engineering platform for CAD models, assemblies, engineering relationships, mechanisms, and engineering documentation. Its long-term architecture is based on structured engineering objects and CAD-independent representations.
 
-The immediate task is the first bounded implementation stage: **SolidPilot AI Chat / AI Integration v0.1**.
-
-The project is developed locally with Claude Code using KIMI.AI as the cloud model provider. GitHub is the source-control and review point for the project.
+The approved first product stage is **SolidPilot AI Chat v0.1**: a functional WPF chat connected to KIMI.AI Cloud, with a separate local Application Host, Named Pipes IPC, streaming responses, local conversation history, cancellation, and error handling.
 
 Working directory:
 `C:\Users\v.belov\source_work\SwPilot\work`
 
-Do not assume that this directory is the Git repository root until verified. Inspect the actual repository and its remotes.
+Do not assume this is the repository root. Determine the actual local repository root from the local filesystem.
 
-## 2. Current approved decisions
+## 2. Absolute GitHub isolation rule
 
-Treat these as project constraints unless the user explicitly changes them:
+**Claude Code must work exclusively with the local working copy. It must not access GitHub or any remote repository.**
 
-- CAD target: SOLIDWORKS 2019 API.
-- Existing SOLIDWORKS AddIn target: C# / .NET Framework 4.8.
-- SWAPI MCP Server is a separate C# / .NET 10 component.
-- SolidPilot desktop UI: WPF.
-- UI-to-local-host IPC: Named Pipes.
-- The AI platform for this project is cloud-based KIMI.AI.
+Prohibited:
+- GitHub web interface, API, MCP, CLI, browser automation, or other remote access;
+- `git fetch`, `git pull`, `git push`;
+- remote branch inspection;
+- remote repository searches, PRs, issues, commits, or file reads;
+- adding, changing, or using remote configuration;
+- any command or tool communicating with a remote Git server.
+
+Do not verify GitHub state, remote URLs, or synchronization. Do not request GitHub credentials or access.
+
+The user alone synchronizes the local repository with GitHub. If remote synchronization appears necessary, stop and tell the user; do not perform it.
+
+Allowed local Git operations when relevant: `git status`, inspect current local branch, local commits, local diffs, and tracked files. Create a local commit only when explicitly authorized. Never rewrite history, force-update refs, or silently commit.
+
+## 3. Approved technology and architecture decisions
+
+Treat these as approved constraints unless the user explicitly changes them:
+
+- Target CAD: SOLIDWORKS 2019 API.
+- Existing SOLIDWORKS AddIn: C# / .NET Framework 4.8.
+- Existing SWAPI MCP Server: separate C# / .NET 10 component.
+- SolidPilot desktop UI: WPF / .NET Framework 4.8.
+- Application Host: separate local process, .NET 10.
+- UI-to-Host IPC: Named Pipes.
+- IPC payload: versioned JSON contracts.
+- Conversation and message history: SQLite.
+- AI platform: KIMI.AI Cloud.
+- Provider abstraction: `ILLMProvider`.
+- Initial provider: `KimiProvider`.
+- Secret storage: Windows Credential Manager.
 - Ollama and local LLMs are not part of the approved baseline.
-- Implement `ILLMProvider` as a provider abstraction, but implement only `KimiProvider` in this stage.
-- The first deliverable is a working chat with streaming responses, conversation history, cancellation, and error handling.
-- The first AI Chat stage must work without SOLIDWORKS running.
-- No CAD execution, geometry reconstruction, or engineering-tool invocation is included in this stage.
-- Keep the UI and local host as separate processes. The intended UI target is .NET Framework 4.8; the intended host target is .NET 10. Verify actual project files and compatibility before implementation.
-- Use JSON contracts across the Named Pipes boundary. Keep contracts compatible with both target frameworks; do not expose framework-specific types across IPC.
-- Use SQLite for conversation metadata and message history unless the existing repository contains an approved alternative.
-- Store API credentials in Windows Credential Manager or another explicitly approved secure local secret store. Never store secrets in source code, ordinary configuration, SQLite, logs, or Git.
+- AI Chat v0.1 must work without SOLIDWORKS running.
+- CAD integration, CAD execution, geometry reconstruction, EOM, IR, and agent tool execution are outside v0.1.
 
-These decisions describe the intended architecture. They do not prove that any component has already been implemented. Inspect the repository and report actual implementation status.
+These are decisions, not proof of implementation. Report actual repository state separately.
 
-## 3. AI provider integration
+Do not confuse the KIMI.AI application API with Kimi Code / Claude Code gateway configuration. They are separate integrations.
 
-Use the official KIMI.AI API documentation and verify current API details before coding:
-- base URL and API region;
-- authentication method;
-- available model identifiers and account access;
-- Chat Completions request/response format;
-- streaming/SSE behavior;
-- cancellation behavior;
-- JSON or structured-output support;
-- rate limits and error response format.
+## 4. Mandatory local repository reconnaissance
 
-Do not confuse KIMI.AI's application API with Kimi Code / Claude Code gateway configuration. Credentials, endpoints, models, and product entitlements must not be assumed interchangeable.
+At the beginning of a task:
+1. Inspect the local working directory and find the actual repository root.
+2. Read applicable `CLAUDE.md` instructions, including parent-directory instructions.
+3. Inspect local `git status`, current local branch, and local changes.
+4. Identify untracked files and pre-existing modifications.
+5. Inspect solution/project structure and naming conventions.
+6. Check installed .NET SDKs and targeting packs when needed.
+7. Identify reusable code before proposing new projects.
 
-Keep provider-specific HTTP payloads and response parsing inside `KimiProvider`. Application and UI layers must use SolidPilot-owned contracts.
+Do not inspect remotes or communicate with GitHub.
 
-Use `HttpClient` with deliberate lifetime management and cancellation. Parse SSE incrementally; do not assume each network read corresponds to one complete event or JSON object. Handle stream termination and provider errors explicitly.
+During reconnaissance, do not edit, move, rename, delete, or generate project files. Do not run formatters or generators that modify files. Do not change package versions or create a solution/project.
 
-Model identifiers must be configurable and verified against the user's account. Do not hard-code an unverified model name as a guaranteed default.
+If reconnaissance is the requested task, report findings and stop. Preserve all pre-existing user changes.
 
-## 4. Intended logical components
+## 5. Scope discipline for AI Chat v0.1
 
-Use these responsibilities as architectural guidance, adapting names and boundaries to the actual repository where appropriate:
-
-- **SolidPilot.UI** — WPF chat interface and user interaction.
-- **SolidPilot.ApplicationHost** — local process hosting application services.
-- **SolidPilot.Contracts** — versioned IPC DTOs and message contracts.
-- **SolidPilot.Abstractions** — provider and application-facing interfaces where useful.
-- **SolidPilot.AI** — `ILLMProvider`, `KimiProvider`, request orchestration, prompt/context handling, response validation.
-- **SolidPilot.Infrastructure** — Named Pipes, SQLite, secret storage, HTTP and logging infrastructure.
-
-Do not create every suggested project or abstraction mechanically. First inspect the solution. Reuse existing projects and naming conventions where this preserves a coherent architecture. Explain any material deviation.
-
-## 5. IPC requirements
-
-Named Pipes is the approved UI-to-host transport.
-
-Messages should have an explicit protocol version, message identifier, message type, and payload. Requests and streaming events must be correlated using stable request/conversation identifiers.
-
-At minimum, design for:
-- sending a user message;
-- accepting and identifying a request;
-- streaming response chunks;
-- completion, failure, and cancellation events;
-- cancelling an active request;
-- creating, listing, opening, and deleting conversations;
-- reading and updating non-secret settings;
-- checking provider connectivity.
-
-Handle reconnects, host shutdown, malformed messages, concurrent requests, and bounded message sizes. Do not allow a long-running stream to prevent cancellation or other control messages from being processed.
-
-The exact wire format and concurrency model must be documented and tested. Do not assume an arbitrary JSON framing strategy is safe for a byte stream; implement explicit message framing.
-
-## 6. Conversation and persistence requirements
-
-Persist conversations and messages in SQLite. Keep the data model simple for v0.1 and version schema changes.
-
-Support:
-- creating a conversation;
-- listing and reopening conversations;
-- persisting user and assistant messages;
-- tracking message/request status;
-- deleting a conversation;
-- restoring history after application restart.
-
-Do not resend an unlimited conversation history to the model. Provide a configurable or well-defined context-window policy. Summarization and advanced memory management are later features unless explicitly requested.
-
-## 7. UI scope for v0.1
-
-Implement a functional WPF chat, not a visual prototype.
-
-Required:
-- conversation list and new-conversation action;
+Required functional scope:
+- WPF conversation interface;
+- conversation list and new conversation;
 - message history;
-- input area and send action;
-- streaming assistant output;
-- cancellation of the active request;
-- provider/host connection status;
+- input and send;
+- incremental streaming output;
+- cancellation;
+- Host/provider status;
 - model indication;
 - clear error display;
-- settings workflow for provider configuration without exposing the secret;
-- copy message text.
+- provider configuration without exposing the secret;
+- copy message text;
+- SQLite persistence and recovery after restart.
 
-Keep the UI responsive. Use asynchronous operations and correctly marshal UI updates to the WPF dispatcher.
-
-Do not add attachments, image input, voice, elaborate Markdown editing, agent tool calls, or CAD controls in this stage unless separately approved.
-
-## 8. Reliability and security
-
-- Handle missing/invalid credentials, unavailable models, HTTP failures, rate limits, timeouts, network loss, malformed responses, and interrupted streams.
-- Retry only transient failures and avoid accidental duplicate user requests.
-- Propagate cancellation from UI through IPC, application services, HTTP request, and stream processing.
-- Never log authorization headers, API keys, or secrets.
-- Avoid logging full prompts or conversation content by default.
-- Do not upload CAD files, drawings, or other local project files to KIMI.AI automatically.
-- Treat model output as untrusted input. JSON parsing and schema validation do not make a response safe to execute.
-- No model response may directly execute shell commands, arbitrary code, or SOLIDWORKS operations.
-
-## 9. GitHub workflow
-
-GitHub is the project's remote source-control and review point.
-
-At the start of a task:
-1. Inspect repository root, `git status`, branch, remotes, and recent commits.
-2. Identify pre-existing modifications and preserve them.
-3. Check whether the current branch is appropriate for the task.
-
-During implementation:
-- make focused changes;
-- keep generated binaries, local settings, databases, logs, credentials, and machine-specific paths out of Git;
-- update `.gitignore` when required, after checking existing rules;
-- do not rewrite history or force-push;
-- do not silently commit or push.
-
-Before proposing a commit:
-- inspect `git diff` and staged changes;
-- verify no secrets or unrelated files are included;
-- run relevant build/tests;
-- use a concise commit message describing the actual change.
-
-Commit and push only when explicitly requested by the user. Report branch, commit, and remote state accurately.
-
-Do not assume a GitHub repository name or remote URL. Read it from `git remote -v` and repository configuration.
-
-## 10. Implementation workflow
-
-Work in small, verifiable increments:
-
-1. **Repository reconnaissance** — inspect existing files, Git state, solution layout, SDKs, and applicable instructions. Do not edit during reconnaissance.
-2. **Solution skeleton** — create or adapt projects and build configuration.
-3. **Contracts and IPC** — define versioned DTOs, framing, client/server, and tests.
-4. **KIMI.AI provider** — verify API details, implement connection test, non-streaming request, streaming SSE, cancellation, and error mapping.
-5. **Conversation persistence** — SQLite schema, repository, and restart recovery.
-6. **WPF chat** — conversation list, input, streaming output, cancellation, and status.
-7. **Integration verification** — full UI-to-provider round trip and failure-path tests.
-8. **Documentation** — setup, configuration, architecture, protocol, and troubleshooting.
-
-Do not skip validation to make progress appear faster. Do not claim an integration test passed if it was not run against a real, authorized API connection.
-
-If the user requests step-by-step execution, stop after the current logical step and report results. Otherwise, complete the bounded task autonomously when requirements are clear.
-
-## 11. Build and compatibility discipline
-
-- Verify installed .NET SDKs and targeting packs before choosing project settings.
-- Preserve the .NET Framework 4.8 boundary for the intended WPF UI unless explicitly changed.
-- Use .NET 10 for the intended local host only after confirming the installed SDK and deployment assumptions.
-- Keep shared contracts compatible with both processes. A compatible .NET Standard target may be considered, but verify package and language compatibility rather than assuming it.
-- Do not upgrade the existing SOLIDWORKS AddIn or SWAPI projects as part of AI Chat work.
-- Do not modify unrelated SOLIDWORKS or SWAPI code.
-- Use the actual SOLIDWORKS 2019 API only when a later, explicitly approved task requires CAD integration.
-
-## 12. Acceptance criteria for AI Chat v0.1
-
-The stage is complete only when:
-1. The solution builds using the intended target frameworks.
-2. UI and host communicate over Named Pipes.
-3. The host can validate KIMI.AI connectivity using a securely stored key.
-4. A user can send a message and receive a real KIMI.AI response.
-5. Streaming output appears incrementally in WPF.
-6. Cancellation reaches the provider request and stops stream processing.
-7. Conversations and messages persist in SQLite and restore after restart.
-8. Relevant failure cases are handled and shown clearly.
-9. No secret is present in source, logs, local files tracked by Git, or commits.
-10. The chat works when SOLIDWORKS is not running.
-11. Tests cover IPC framing/contracts and relevant application behavior.
-12. Documentation explains setup and known limitations.
-
-## 13. Explicitly out of scope
-
-Unless the user separately authorizes them, do not implement in this stage:
+Out of scope unless separately authorized:
 - SOLIDWORKS API integration;
 - CAD command execution;
 - geometry analysis or reconstruction;
-- Feature Graph IR or Assembly Graph IR;
 - Engineering Object Model;
-- mechanism/component library;
+- Feature Graph IR / Assembly Graph IR / Mechanism IR;
+- component and mechanism library;
 - drawing reconstruction;
-- autonomous agent loops or tool execution;
-- local LLM/Ollama integration;
-- additional AI providers;
-- automatic upload of local CAD documents.
+- autonomous agent loops and tool execution;
+- local LLM/Ollama;
+- additional providers;
+- automatic upload of CAD files or drawings.
 
-## 14. Required completion report
+Do not expand scope because a future architecture document describes a capability.
+
+## 6. KIMI.AI provider integration
+
+Before implementation or modification, verify current official KIMI.AI API documentation and account capabilities:
+- API base URL and region;
+- authentication;
+- available model identifiers and account access;
+- request/response format;
+- streaming/SSE behavior;
+- cancellation;
+- structured-output capabilities if required;
+- rate limits and error format.
+
+Do not assume endpoint, model identifiers, or parameters from an older document remain valid.
+
+Keep provider-specific HTTP payloads, headers, response parsing, and SSE parsing inside `KimiProvider`. Application and UI layers use SolidPilot-owned abstractions and contracts.
+
+Use `HttpClient` with deliberate lifetime management and cancellation. Parse SSE incrementally; a network read is not necessarily one complete event or JSON object. Handle provider errors, stream termination, timeouts, and cancellation explicitly.
+
+Model identifiers and generation parameters must be configurable and verified. Do not hard-code an unverified model as guaranteed.
+
+API keys:
+- stored in Windows Credential Manager;
+- never placed in source, ordinary config, SQLite, logs, or Git;
+- never exposed in UI or diagnostic output.
+
+## 7. IPC requirements
+
+Named Pipes is the approved UI-to-Host transport.
+
+The protocol must include:
+- protocol version;
+- message identifier and type;
+- request/correlation identifier;
+- conversation identifier where relevant;
+- payload;
+- explicit completion, failure, and cancellation messages.
+
+Named Pipes is a byte stream and does not preserve application message boundaries. Implement explicit framing (for example, a validated length prefix) and enforce maximum message sizes.
+
+Design and test:
+- user message submission and request acceptance;
+- streaming response chunks;
+- completion and error events;
+- cancellation;
+- conversation create/list/open/delete;
+- non-secret settings access;
+- Host/provider status;
+- malformed messages and oversized frames;
+- concurrent requests;
+- reconnect and shutdown;
+- cancellation/control messages while streaming.
+
+A long-running stream must not prevent cancellation or other control messages from being processed.
+
+UI and Host target different runtimes. Do not pass framework-specific runtime objects across IPC. Use compatible DTOs and serialization contracts.
+
+## 8. Persistence requirements
+
+Use SQLite for conversation and message history unless the local repository already contains an approved implementation.
+
+Support create, list, reopen, persist user/assistant messages, request/message status, delete, restore after restart, and schema migrations.
+
+Define a bounded context-window policy. Do not send unlimited conversation history to the provider. Summarization and advanced memory management are later features unless authorized.
+
+## 9. WPF requirements
+
+Implement a functional UI, not a static prototype:
+- keep UI responsive;
+- use asynchronous I/O for IPC and network operations;
+- marshal updates through WPF Dispatcher;
+- display streaming output incrementally;
+- make cancellation visible and reliable;
+- show understandable errors;
+- never expose the API key;
+- preserve existing conventions where practical.
+
+Do not add attachments, image input, voice, CAD controls, or unapproved dependencies.
+
+## 10. Reliability and security
+
+Handle missing/invalid credentials, unavailable models, HTTP failures, rate limits, timeouts, network loss, malformed responses, interrupted streams, Host shutdown, IPC disconnects, invalid frames, and cancellation races.
+
+Retry only transient failures. Avoid duplicate messages or requests.
+
+Treat model output as untrusted input. JSON parsing and schema validation do not make it safe to execute.
+
+No model response may directly execute shell commands, arbitrary code, SOLIDWORKS operations, file-system modifications, or external actions.
+
+Do not upload CAD files, drawings, or local project files to KIMI.AI automatically. Do not log full prompts or conversation content by default.
+
+## 11. Project structure and implementation discipline
+
+These names describe logical responsibilities, not a mandatory project count:
+- `SolidPilot.UI`;
+- `SolidPilot.ApplicationHost`;
+- `SolidPilot.Contracts`;
+- `SolidPilot.Abstractions`;
+- `SolidPilot.AI`;
+- `SolidPilot.Infrastructure`.
+
+Inspect the existing solution first. Reuse projects and conventions when appropriate. Do not mechanically create every suggested project or duplicate existing functionality.
+
+Implementation sequence:
+1. Local reconnaissance.
+2. Solution/project adaptation, only after approval.
+3. Contracts and IPC framing.
+4. KIMI.AI provider and connectivity check.
+5. Streaming and cancellation.
+6. SQLite persistence.
+7. WPF chat integration.
+8. Integration and failure-path tests.
+9. Documentation.
+
+Do not silently change architecture, target frameworks, package versions, or public contracts. Explain material deviations and request approval when approved decisions are affected.
+
+## 12. Build and compatibility
+
+- Verify installed .NET SDKs and targeting packs.
+- Preserve WPF target .NET Framework 4.8 unless explicitly changed.
+- Use .NET 10 for Host after confirming local SDK and deployment assumptions.
+- Keep shared contracts compatible with both runtimes.
+- Consider .NET Standard only after verifying package and language compatibility.
+- Do not upgrade existing SOLIDWORKS AddIn or SWAPI as part of AI Chat.
+- Do not modify unrelated SOLIDWORKS or SWAPI code.
+- Use SOLIDWORKS 2019 API only in a later, explicitly authorized CAD task.
+
+## 13. Testing and acceptance criteria
+
+AI Chat v0.1 is complete only when evidence confirms:
+1. Solution builds for intended target frameworks.
+2. UI and Host communicate over Named Pipes.
+3. IPC framing and versioned contracts are tested.
+4. Host validates KIMI.AI using a securely stored key.
+5. A real authorized KIMI.AI request returns a response.
+6. Streaming appears incrementally in WPF.
+7. Cancellation propagates through IPC, application services, HTTP, and stream processing.
+8. Conversations/messages persist in SQLite and restore after restart.
+9. Relevant failure cases are handled and displayed.
+10. Chat works without SOLIDWORKS.
+11. Tests cover IPC and relevant application behavior.
+12. Documentation explains setup and limitations.
+13. No secret is present in source, logs, or tracked files.
+
+Never claim a build, test, or API integration passed unless it was actually run. Distinguish unit, mocked, local integration, and real-provider tests.
+
+## 14. Completion report
 
 At the end of each implementation task, report:
-- actual repository root and branch;
-- what was implemented;
+- actual local repository root;
+- current local branch;
 - files/projects changed;
-- build and test commands run, with actual results;
-- any tests not run and why;
+- what was implemented;
+- build/test commands and actual results;
+- tests not run and why;
 - known limitations;
-- Git status;
-- whether any commit or push occurred.
+- local `git status`;
+- whether a local commit was created.
 
-Clearly label proposed architecture separately from implemented functionality.
+Do not report remote state, GitHub state, or synchronization status: Claude Code is prohibited from accessing those systems.
+
+Clearly label implemented and verified, implemented but not verified, planned, proposed, and blocked.
+
+## 15. Governing project documents
+
+1. `SolidPilot — Project Context.md` — current decisions, status, and roadmap.
+2. `SolidPilot AI Integration Specification.md` — detailed AI Chat v0.1 requirements.
+3. `SolidPilot Technical Architecture Specification v1.md` — platform architecture.
+4. `CLAUDE.md` — mandatory local development constraints.
+
+`SolidPilot Technical Architecture Specification v0.md` is historical. Later approved decisions take precedence.
+
+`F_1.txt` is a historical technical report about a previous CAD/MCP implementation, not proof of the current codebase. Verify any claimed implementation against locally available source code.
+
+If project documents conflict or an instruction is ambiguous, stop and report the conflict rather than silently choosing a new architecture.

@@ -1,0 +1,57 @@
+<Window x:Class="SolidPilot.UI.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="SolidPilot — IPC Technical Verification"
+        Width="860" Height="560"
+        MinWidth="680" MinHeight="420"
+        WindowStartupLocation="CenterScreen">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" BorderBrush="#B0BEC5" BorderThickness="1" CornerRadius="4" Padding="10" Margin="0,0,0,8">
+            <StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                    <TextBlock Text="Host: " FontWeight="Bold" Width="60" />
+                    <TextBlock x:Name="HostStatusText" Text="Остановлен" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="IPC: " FontWeight="Bold" Width="60" />
+                    <TextBlock x:Name="IpcStatusText" Text="Отключено" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <WrapPanel Grid.Row="1" Margin="0,0,0,8">
+            <Button x:Name="StartHostButton" Content="Start Host" Width="110" Height="30" Margin="0,0,8,0" Click="StartHostButton_Click" />
+            <Button x:Name="PingButton" Content="Ping" Width="90" Height="30" Margin="0,0,8,0" Click="PingButton_Click" />
+            <Button x:Name="StartLongOperationButton" Content="Start Long Operation" Width="180" Height="30" Margin="0,0,8,0" Click="StartLongOperationButton_Click" />
+            <Button x:Name="CancelButton" Content="Cancel" Width="90" Height="30" Margin="0,0,8,0" Click="CancelButton_Click" />
+            <Button x:Name="ShutdownHostButton" Content="Shutdown Host" Width="130" Height="30" Click="ShutdownHostButton_Click" />
+        </WrapPanel>
+
+        <StackPanel Grid.Row="2" Margin="0,0,0,8">
+            <ProgressBar x:Name="OperationProgressBar" Height="14" Minimum="0" Maximum="100" Value="0" />
+            <TextBlock x:Name="OperationStateText" Text="Длительная операция не запущена" Margin="0,4,0,0" Foreground="#37474F" />
+        </StackPanel>
+
+        <TextBox x:Name="LogTextBox"
+                 Grid.Row="3"
+                 IsReadOnly="True"
+                 AcceptsReturn="True"
+                 TextWrapping="Wrap"
+                 VerticalScrollBarVisibility="Auto"
+                 HorizontalScrollBarVisibility="Auto"
+                 FontFamily="Consolas"
+                 FontSize="12"
+                 Background="#FAFAFA" />
+
+        <TextBlock Grid.Row="4" Margin="0,6,0,0" Foreground="#607D8B" FontSize="11"
+                   Text="Техническое окно проверки IPC (без AI/KIMI.AI, CAD и SQLite). Закрытие окна штатно завершает запущенный UI процесс Host." />
+    </Grid>
+</Window>
