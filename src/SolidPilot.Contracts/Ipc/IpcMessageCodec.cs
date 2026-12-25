@@ -27,7 +27,17 @@ namespace SolidPilot.Contracts.Ipc
                 { IpcMessageTypes.OperationStarted, typeof(OperationStartedPayload) },
                 { IpcMessageTypes.OperationProgress, typeof(OperationProgressPayload) },
                 { IpcMessageTypes.OperationCompleted, typeof(OperationCompletedPayload) },
-                { IpcMessageTypes.OperationFailed, typeof(OperationFailedPayload) }
+                { IpcMessageTypes.OperationFailed, typeof(OperationFailedPayload) },
+                { IpcMessageTypes.ChatCompletionRequest, typeof(ChatCompletionRequestPayload) },
+                { IpcMessageTypes.ChatStreamChunk, typeof(ChatStreamChunkPayload) },
+                { IpcMessageTypes.ChatCompletionCompleted, typeof(ChatCompletionCompletedPayload) },
+                { IpcMessageTypes.ChatCompletionFailed, typeof(ChatCompletionFailedPayload) },
+                { IpcMessageTypes.SetApiKeyRequest, typeof(SetApiKeyRequestPayload) },
+                { IpcMessageTypes.GetApiKeyStatusRequest, typeof(EmptyPayload) },
+                { IpcMessageTypes.DeleteApiKeyRequest, typeof(EmptyPayload) },
+                { IpcMessageTypes.ApiKeyStatusResponse, typeof(ApiKeyStatusResponsePayload) },
+                { IpcMessageTypes.ValidateProviderRequest, typeof(ValidateProviderRequestPayload) },
+                { IpcMessageTypes.ProviderStatus, typeof(ProviderStatusPayload) }
             };
 
         public static IpcEnvelope Create<TPayload>(
@@ -90,8 +100,9 @@ namespace SolidPilot.Contracts.Ipc
                     raw = serializer.ReadObject(ms);
                 }
             }
-            catch (Exception ex) when (ex is SerializationException || ex is ArgumentException || ex is InvalidOperationException)
+            catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
+                // Untrusted wire JSON can surface XmlException/InvalidDataException in addition to SerializationException.
                 throw new IpcProtocolException(IpcErrorCodes.MalformedMessage, "Envelope is not valid IPC JSON.");
             }
 
@@ -163,7 +174,7 @@ namespace SolidPilot.Contracts.Ipc
                     return (TPayload)serializer.ReadObject(ms);
                 }
             }
-            catch (Exception ex) when (ex is SerializationException || ex is ArgumentException || ex is InvalidOperationException)
+            catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
                 throw new IpcProtocolException(IpcErrorCodes.InvalidPayload, "Payload does not match DTO " + typeof(TPayload).Name + ".");
             }

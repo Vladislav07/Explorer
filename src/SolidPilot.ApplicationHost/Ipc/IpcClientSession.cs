@@ -4,6 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using SolidPilot.ApplicationHost.AI;
+using SolidPilot.ApplicationHost.Chat;
+using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Core.Operations;
 
@@ -16,117 +19,144 @@ namespace SolidPilot.ApplicationHost.Ipc
     /// </summary>
     public sealed class IpcClientSession
     {
+        private const int WriteTimeoutMilliseconds = 15000;
+
         private readonly Stream _stream;
         private readonly CancellationTokenSource _hostShutdownCts;
         private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
         private readonly ConcurrentDictionary<string, ActiveOperation> _activeOperations =
             new ConcurrentDictionary<string, ActiveOperation>(StringComparer.Ordinal);
         private readonly CancellationTokenSource _sessionCts = new CancellationTokenSource();
+        private readonly ChatCommandProcessor _chatProcessor;
 
         public bool ShutdownRequested { get; private set; }
 
-        public IpcClientSession(Stream stream, CancellationTokenSource hostShutdownCts)
+        public IpcClientSession(
+            Stream stream,
+            CancellationTokenSource hostShutdownCts,
+            KimiProvider llmProvider = null,
+            KimiProviderOptions kimiOptions = null)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             _hostShutdownCts = hostShutdownCts ?? throw new ArgumentNullException(nameof(hostShutdownCts));
+            _chatProcessor = llmProvider != null && kimiOptions != null
+                ? new ChatCommandProcessor(llmProvider, kimiOptions)
+                : null;
         }
 
         public async Task RunAsync(CancellationToken hostShutdownToken)
         {
             var runningTasks = new List<Task>();
-
-            try
+            // Link host-level shutdown into session token so an idle ReadFrameAsync unblocks immediately on Ctrl+C/shutdown.
+            using (hostShutdownToken.Register(() =>
             {
-                while (!_sessionCts.IsCancellationRequested && !hostShutdownToken.IsCancellationRequested)
+                try
                 {
-                    byte[] frame;
+                    _sessionCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Session already disposed.
+                }
+            }))
+            {
+                try
+                {
+                    while (!_sessionCts.IsCancellationRequested)
+                    {
+                        byte[] frame;
+                        try
+                        {
+                            frame = await IpcFraming.ReadFrameAsync(_stream, _sessionCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (_sessionCts.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch (IpcProtocolException ex)
+                        {
+                            // Frame length is invalid or oversized: byte-stream framing is desynchronized.
+                            // Do not allocate/read further frames; log and close this connection cleanly.
+                            Console.WriteLine("[Host] Closing connection due to framing error " + ex.ErrorCode + ": " + ex.Message);
+                            break;
+                        }
+                        catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException)
+                        {
+                            Console.WriteLine("[Host] Connection read ended: " + ex.Message);
+                            break;
+                        }
+
+                        if (frame == null)
+                        {
+                            Console.WriteLine("[Host] Client closed pipe (clean EOF).");
+                            break;
+                        }
+
+                        IpcEnvelope envelope;
+                        try
+                        {
+                            envelope = IpcMessageCodec.DecodeEnvelope(frame);
+                        }
+                        catch (IpcProtocolException ex)
+                        {
+                            await TrySendFailureAsync(Guid.Empty.ToString(), ex.ErrorCode, ex.Message).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        try
+                        {
+                            IpcMessageCodec.ValidateEnvelope(envelope);
+                        }
+                        catch (IpcProtocolException ex)
+                        {
+                            string correlationId = string.IsNullOrWhiteSpace(envelope.RequestId)
+                                ? Guid.Empty.ToString()
+                                : envelope.RequestId;
+                            Console.WriteLine("[Host] Envelope validation failed: " + ex.ErrorCode);
+                            await TrySendFailureAsync(correlationId, ex.ErrorCode, ex.Message).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        bool stopSession = await DispatchAsync(envelope, hostShutdownToken, runningTasks).ConfigureAwait(false);
+                        if (stopSession)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
                     try
                     {
-                        frame = await IpcFraming.ReadFrameAsync(_stream, _sessionCts.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (_sessionCts.IsCancellationRequested || hostShutdownToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
-                    catch (IpcProtocolException ex)
-                    {
-                        // Frame length is invalid or oversized: byte-stream framing is desynchronized.
-                        // Do not allocate/read further frames; log and close this connection cleanly.
-                        Console.WriteLine("[Host] Closing connection due to framing error " + ex.ErrorCode + ": " + ex.Message);
-                        break;
-                    }
-                    catch (IOException ex)
-                    {
-                        Console.WriteLine("[Host] Connection read ended: " + ex.Message);
-                        break;
+                        _sessionCts.Cancel();
                     }
                     catch (ObjectDisposedException)
                     {
-                        break;
+                        // Already cancelled.
                     }
 
-                    if (frame == null)
+                    foreach (var pair in _activeOperations)
                     {
-                        Console.WriteLine("[Host] Client closed pipe (clean EOF).");
-                        break;
+                        try
+                        {
+                            pair.Value.Cancellation.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // Operation already finished.
+                        }
                     }
 
-                    IpcEnvelope envelope;
-                    try
+                    if (runningTasks.Count > 0)
                     {
-                        envelope = IpcMessageCodec.DecodeEnvelope(frame);
-                    }
-                    catch (IpcProtocolException ex)
-                    {
-                        await TrySendFailureAsync(Guid.Empty.ToString(), ex.ErrorCode, ex.Message).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    try
-                    {
-                        IpcMessageCodec.ValidateEnvelope(envelope);
-                    }
-                    catch (IpcProtocolException ex)
-                    {
-                        string correlationId = string.IsNullOrWhiteSpace(envelope.RequestId)
-                            ? Guid.Empty.ToString()
-                            : envelope.RequestId;
-                        Console.WriteLine("[Host] Envelope validation failed: " + ex.ErrorCode);
-                        await TrySendFailureAsync(correlationId, ex.ErrorCode, ex.Message).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    bool stopSession = await DispatchAsync(envelope, hostShutdownToken, runningTasks).ConfigureAwait(false);
-                    if (stopSession)
-                    {
-                        break;
-                    }
-                }
-            }
-            finally
-            {
-                _sessionCts.Cancel();
-                foreach (var pair in _activeOperations)
-                {
-                    try
-                    {
-                        pair.Value.Cancellation.Cancel();
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        // Operation already finished.
-                    }
-                }
-
-                if (runningTasks.Count > 0)
-                {
-                    try
-                    {
-                        await Task.WhenAny(Task.WhenAll(runningTasks), Task.Delay(TimeSpan.FromSeconds(3))).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Individual operation exceptions are handled inside their own tasks.
+                        try
+                        {
+                            await Task.WhenAny(Task.WhenAll(runningTasks), Task.Delay(TimeSpan.FromSeconds(3))).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Individual operation exceptions are handled inside their own tasks.
+                        }
                     }
                 }
             }
@@ -193,19 +223,30 @@ namespace SolidPilot.ApplicationHost.Ipc
                             return false;
                         }
 
-                        await SendAsync(IpcMessageCodec.Create(
-                            IpcMessageTypes.OperationStarted,
-                            envelope.RequestId,
-                            new OperationStartedPayload
-                            {
-                                TotalSteps = payload.TotalSteps,
-                                StartedAtUtc = DateTime.UtcNow.ToString("O")
-                            },
-                            envelope.ConversationId)).ConfigureAwait(false);
+                        try
+                        {
+                            await SendAsync(IpcMessageCodec.Create(
+                                IpcMessageTypes.OperationStarted,
+                                envelope.RequestId,
+                                new OperationStartedPayload
+                                {
+                                    TotalSteps = payload.TotalSteps,
+                                    StartedAtUtc = DateTime.UtcNow.ToString("O")
+                                },
+                                envelope.ConversationId)).ConfigureAwait(false);
 
-                        Task opTask = Task.Run(() => RunLongOperationAsync(envelope, payload, active));
-                        runningTasks.Add(opTask);
-                        return false;
+                            Task opTask = Task.Run(() => RunLongOperationAsync(envelope, payload, active));
+                            runningTasks.Add(opTask);
+                            return false;
+                        }
+                        catch
+                        {
+                            // Do not leak registration/CTS if session fails before the operation task is started.
+                            ActiveOperation removed;
+                            _activeOperations.TryRemove(envelope.RequestId, out removed);
+                            operationCts.Dispose();
+                            throw;
+                        }
                     }
 
                     case IpcMessageTypes.CancelRequest:
@@ -255,6 +296,66 @@ namespace SolidPilot.ApplicationHost.Ipc
                         return true;
                     }
 
+                    case IpcMessageTypes.ChatCompletionRequest:
+                    {
+                        if (_chatProcessor == null)
+                        {
+                            await TrySendChatFailureUnconfiguredAsync(envelope, sendProcessorUnavailable: true).ConfigureAwait(false);
+                            return false;
+                        }
+
+                        Task chatTask = _chatProcessor.RunChatAsync(
+                            envelope,
+                            _sessionCts.Token,
+                            SendAsync,
+                            TryRegisterOperation,
+                            RemoveOperation);
+                        runningTasks.Add(chatTask);
+                        return false;
+                    }
+
+                    case IpcMessageTypes.SetApiKeyRequest:
+                    {
+                        // Dedicated secret-bearing command — payload is never logged or echoed.
+                        if (_chatProcessor != null)
+                        {
+                            await _chatProcessor.HandleSetApiKeyAsync(envelope, SendAsync).ConfigureAwait(false);
+                        }
+
+                        return false;
+                    }
+
+                    case IpcMessageTypes.GetApiKeyStatusRequest:
+                    {
+                        if (_chatProcessor != null)
+                        {
+                            await _chatProcessor.HandleGetApiKeyStatusAsync(envelope, SendAsync).ConfigureAwait(false);
+                        }
+
+                        return false;
+                    }
+
+                    case IpcMessageTypes.DeleteApiKeyRequest:
+                    {
+                        if (_chatProcessor != null)
+                        {
+                            await _chatProcessor.HandleDeleteApiKeyAsync(envelope, SendAsync).ConfigureAwait(false);
+                        }
+
+                        return false;
+                    }
+
+                    case IpcMessageTypes.ValidateProviderRequest:
+                    {
+                        if (_chatProcessor != null)
+                        {
+                            Task validateTask = _chatProcessor.RunValidateProviderAsync(envelope, _sessionCts.Token, SendAsync);
+                            runningTasks.Add(validateTask);
+                        }
+
+                        return false;
+                    }
+
                     default:
                         await TrySendFailureAsync(
                             envelope.RequestId,
@@ -268,10 +369,17 @@ namespace SolidPilot.ApplicationHost.Ipc
                 await TrySendFailureAsync(envelope.RequestId, ex.ErrorCode, ex.Message).ConfigureAwait(false);
                 return false;
             }
-            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException)
+            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is OperationCanceledException)
             {
                 Console.WriteLine("[Host] Send/receive transport error in session: " + ex.Message);
                 return true;
+            }
+            catch (Exception ex)
+            {
+                // An unexpected application/protocol failure on one command must never kill the Host process.
+                Console.WriteLine("[Host] Unexpected dispatch exception: " + ex.GetType().Name + ": " + ex.Message);
+                await TrySendFailureAsync(envelope.RequestId, IpcErrorCodes.OperationException, ex.Message).ConfigureAwait(false);
+                return false;
             }
         }
 
@@ -318,16 +426,10 @@ namespace SolidPilot.ApplicationHost.Ipc
                     lastCompletedStep,
                     "Operation cancelled.").ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException)
-            {
-                // Client disconnected while operation was reporting progress.
-            }
             catch (Exception ex)
             {
-                await TrySendFailureAsync(
-                    requestEnvelope.RequestId,
-                    IpcErrorCodes.OperationException,
-                    ex.Message).ConfigureAwait(false);
+                // Transport closed or send timed out: session teardown handles the connection.
+                Console.WriteLine("[Host] Operation ended without sending completion (" + ex.GetType().Name + ").");
             }
             finally
             {
@@ -357,9 +459,9 @@ namespace SolidPilot.ApplicationHost.Ipc
                     },
                     requestEnvelope.ConversationId)).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException)
+            catch (Exception ex)
             {
-                // Client pipe already closed; nothing further to send.
+                Console.WriteLine("[Host] Could not deliver operation completion: " + ex.GetType().Name);
             }
         }
 
@@ -376,23 +478,49 @@ namespace SolidPilot.ApplicationHost.Ipc
                         Message = message
                     })).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException)
+            catch (Exception)
             {
-                // Client pipe closed before failure could be delivered.
+                // Client pipe closed or write timed out before failure could be delivered.
             }
+        }
+
+        internal bool TryRegisterOperation(string requestId, CancellationTokenSource cts)
+        {
+            return _activeOperations.TryAdd(requestId, new ActiveOperation(cts));
+        }
+
+        internal void RemoveOperation(string requestId, CancellationTokenSource cts)
+        {
+            ActiveOperation existing;
+            if (_activeOperations.TryGetValue(requestId, out existing) && ReferenceEquals(existing.Cancellation, cts))
+            {
+                ActiveOperation removed;
+                _activeOperations.TryRemove(requestId, out removed);
+            }
+        }
+
+        private Task TrySendChatFailureUnconfiguredAsync(IpcEnvelope envelope, bool sendProcessorUnavailable)
+        {
+            return TrySendFailureAsync(
+                envelope.RequestId,
+                IpcErrorCodes.OperationException,
+                "Chat processor is not configured on this Host.");
         }
 
         private async Task SendAsync(IpcEnvelope envelope)
         {
             byte[] bytes = IpcMessageCodec.Encode(envelope);
-            await _writeGate.WaitAsync().ConfigureAwait(false);
-            try
+            using (var writeTimeoutCts = new CancellationTokenSource(WriteTimeoutMilliseconds))
             {
-                await IpcFraming.WriteFrameAsync(_stream, bytes, CancellationToken.None).ConfigureAwait(false);
-            }
-            finally
-            {
-                _writeGate.Release();
+                await _writeGate.WaitAsync(writeTimeoutCts.Token).ConfigureAwait(false);
+                try
+                {
+                    await IpcFraming.WriteFrameAsync(_stream, bytes, writeTimeoutCts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeGate.Release();
+                }
             }
         }
 

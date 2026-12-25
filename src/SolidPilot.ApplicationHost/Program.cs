@@ -1,7 +1,11 @@
 using System;
+using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
+using SolidPilot.ApplicationHost.AI;
+using SolidPilot.ApplicationHost.Configuration;
+using SolidPilot.ApplicationHost.Diagnostics;
 using SolidPilot.ApplicationHost.Ipc;
 using SolidPilot.Contracts.Ipc;
 
@@ -22,17 +26,38 @@ namespace SolidPilot.ApplicationHost
                 }
             }
 
+            KimiProviderOptions options = KimiProviderOptions.Load();
+            if (!KimiProviderOptions.IsValidBaseUrl(options.BaseUrl, out string urlError))
+            {
+                DiagnosticLogger.Write("invalid_base_url", "Configuration", null, urlError);
+                Console.Error.WriteLine("[Host] Invalid BaseUrl (" + urlError + ") — falling back to default HTTPS endpoint.");
+                options.BaseUrl = KimiProviderOptions.DefaultBaseUrl;
+            }
+
+            using (var handler = new HttpClientHandler
+            {
+                // Never follow redirects with Bearer token to another host.
+                AllowAutoRedirect = false,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            })
+            using (var httpClient = new HttpClient(handler, disposeHandler: true)
+            {
+                // Per-request CancellationToken timeouts are applied inside KimiProvider for precise Timeout vs Cancel mapping.
+                Timeout = System.Threading.Timeout.InfiniteTimeSpan
+            })
             using (var shutdownCts = new CancellationTokenSource())
             {
+                var kimiProvider = new KimiProvider(httpClient, options);
+
                 Console.CancelKeyPress += (sender, e) =>
                 {
                     e.Cancel = true;
                     shutdownCts.Cancel();
                 };
 
-                var server = new IpcServer(pipeName, shutdownCts);
+                var server = new IpcServer(pipeName, shutdownCts, kimiProvider, options);
                 Console.WriteLine("[Host] Starting SolidPilot Application Host (.NET " +
-                    Environment.Version + "), pipe=" + pipeName);
+                    Environment.Version + "), pipe=" + pipeName + ", BaseUrl=" + options.BaseUrl);
 
                 try
                 {
@@ -47,6 +72,7 @@ namespace SolidPilot.ApplicationHost
                 }
                 catch (Exception ex)
                 {
+                    DiagnosticLogger.Write("host_fatal_error", ex.GetType().Name, null, null);
                     Console.Error.WriteLine("[Host] Fatal startup/runtime error: " + ex.Message);
                     return 1;
                 }

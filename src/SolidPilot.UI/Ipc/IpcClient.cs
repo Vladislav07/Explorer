@@ -45,6 +45,8 @@ namespace SolidPilot.UI.Ipc
         public async Task ConnectAsync(string pipeName, TimeSpan timeout, CancellationToken cancellationToken)
         {
             int connectionId = Interlocked.Increment(ref _connectionId);
+            CancellationTokenSource previousCts = _lifetimeCts;
+            Task previousLoop = _readLoopTask;
             Disconnect();
 
             var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -69,8 +71,32 @@ namespace SolidPilot.UI.Ipc
             }
 
             _pipe = pipe;
-            _lifetimeCts = new CancellationTokenSource();
-            _readLoopTask = Task.Run(() => ReadLoopAsync(_pipe, _lifetimeCts.Token, connectionId));
+            var currentCts = new CancellationTokenSource();
+            _lifetimeCts = currentCts;
+            var currentPipe = pipe;
+            Task currentLoop = Task.Run(() => ReadLoopAsync(currentPipe, currentCts.Token, connectionId));
+            _readLoopTask = currentLoop;
+
+            // Dispose replaced CancellationTokenSource only after its read loop has stopped using it.
+            if (previousCts != null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    if (previousLoop != null)
+                    {
+                        try
+                        {
+                            await previousLoop.ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Read loop failures are reported via Disconnected.
+                        }
+                    }
+
+                    previousCts.Dispose();
+                });
+            }
         }
 
         public Task<PingResponsePayload> PingAsync(string message, CancellationToken cancellationToken)
@@ -109,6 +135,69 @@ namespace SolidPilot.UI.Ipc
                 TimeSpan.FromSeconds(10),
                 null,
                 cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task SendChatCompletionAsync(
+            ChatCompletionRequestPayload payload,
+            string requestId,
+            string conversationId,
+            CancellationToken cancellationToken)
+        {
+            IpcEnvelope envelope = IpcMessageCodec.Create(
+                IpcMessageTypes.ChatCompletionRequest,
+                requestId,
+                payload,
+                conversationId);
+
+            await SendEnvelopeAsync(envelope, cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task<ApiKeyStatusResponsePayload> SetApiKeyAsync(string apiKey, CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<ApiKeyStatusResponsePayload>(
+                IpcMessageTypes.SetApiKeyRequest,
+                Guid.NewGuid().ToString("N"),
+                new SetApiKeyRequestPayload { ApiKey = apiKey },
+                IpcMessageTypes.ApiKeyStatusResponse,
+                TimeSpan.FromSeconds(10),
+                null,
+                cancellationToken);
+        }
+
+        public Task<ApiKeyStatusResponsePayload> GetApiKeyStatusAsync(CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<ApiKeyStatusResponsePayload>(
+                IpcMessageTypes.GetApiKeyStatusRequest,
+                Guid.NewGuid().ToString("N"),
+                new EmptyPayload(),
+                IpcMessageTypes.ApiKeyStatusResponse,
+                TimeSpan.FromSeconds(10),
+                null,
+                cancellationToken);
+        }
+
+        public Task<ApiKeyStatusResponsePayload> DeleteApiKeyAsync(CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<ApiKeyStatusResponsePayload>(
+                IpcMessageTypes.DeleteApiKeyRequest,
+                Guid.NewGuid().ToString("N"),
+                new EmptyPayload(),
+                IpcMessageTypes.ApiKeyStatusResponse,
+                TimeSpan.FromSeconds(10),
+                null,
+                cancellationToken);
+        }
+
+        public Task<ProviderStatusPayload> ValidateProviderAsync(string model, CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<ProviderStatusPayload>(
+                IpcMessageTypes.ValidateProviderRequest,
+                Guid.NewGuid().ToString("N"),
+                new ValidateProviderRequestPayload { Model = model },
+                IpcMessageTypes.ProviderStatus,
+                TimeSpan.FromSeconds(45),
+                null,
+                cancellationToken);
         }
 
         public async Task CancelOperationAsync(string targetRequestId, CancellationToken cancellationToken)
@@ -249,6 +338,13 @@ namespace SolidPilot.UI.Ipc
                     return IpcMessageCodec.Create(messageType, requestId, (StartOperationRequestPayload)payload, conversationId);
                 case IpcMessageTypes.HostShutdownRequest:
                     return IpcMessageCodec.Create(messageType, requestId, (HostShutdownRequestPayload)payload, conversationId);
+                case IpcMessageTypes.SetApiKeyRequest:
+                    return IpcMessageCodec.Create(messageType, requestId, (SetApiKeyRequestPayload)payload, conversationId);
+                case IpcMessageTypes.GetApiKeyStatusRequest:
+                case IpcMessageTypes.DeleteApiKeyRequest:
+                    return IpcMessageCodec.Create(messageType, requestId, (EmptyPayload)payload, conversationId);
+                case IpcMessageTypes.ValidateProviderRequest:
+                    return IpcMessageCodec.Create(messageType, requestId, (ValidateProviderRequestPayload)payload, conversationId);
                 default:
                     throw new ArgumentException("Unsupported client request message type: " + messageType);
             }
