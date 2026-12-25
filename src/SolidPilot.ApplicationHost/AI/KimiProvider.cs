@@ -249,6 +249,12 @@ namespace SolidPilot.ApplicationHost.AI
                     if (!string.IsNullOrEmpty(reasoningDelta))
                     {
                         reasoningBuilder.Append(reasoningDelta);
+                        yield return new LlmStreamEvent
+                        {
+                            Type = LlmStreamEventType.ReasoningDelta,
+                            ReasoningDelta = reasoningDelta,
+                            Model = lastModel
+                        };
                     }
 
                     if (!string.IsNullOrEmpty(choice.FinishReason))

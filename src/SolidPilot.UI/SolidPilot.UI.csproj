@@ -53,6 +53,7 @@
       <DependentUpon>MainWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="ChatMessageItem.cs" />
+    <Compile Include="ConversationListItem.cs" />
     <Compile Include="Ipc\HostProcessManager.cs" />
     <Compile Include="Ipc\IpcClient.cs" />
   </ItemGroup>

@@ -37,7 +37,18 @@ namespace SolidPilot.Contracts.Ipc
                 { IpcMessageTypes.DeleteApiKeyRequest, typeof(EmptyPayload) },
                 { IpcMessageTypes.ApiKeyStatusResponse, typeof(ApiKeyStatusResponsePayload) },
                 { IpcMessageTypes.ValidateProviderRequest, typeof(ValidateProviderRequestPayload) },
-                { IpcMessageTypes.ProviderStatus, typeof(ProviderStatusPayload) }
+                { IpcMessageTypes.ProviderStatus, typeof(ProviderStatusPayload) },
+                { IpcMessageTypes.CreateConversation, typeof(CreateConversationRequestPayload) },
+                { IpcMessageTypes.ConversationCreated, typeof(ConversationHistoryPayload) },
+                { IpcMessageTypes.ListConversations, typeof(ListConversationsRequestPayload) },
+                { IpcMessageTypes.ConversationListResponse, typeof(ListConversationsResponsePayload) },
+                { IpcMessageTypes.GetConversation, typeof(GetConversationRequestPayload) },
+                { IpcMessageTypes.ConversationDetails, typeof(ConversationHistoryPayload) },
+                { IpcMessageTypes.RenameConversation, typeof(RenameConversationRequestPayload) },
+                { IpcMessageTypes.ConversationRenamed, typeof(RenameConversationResponsePayload) },
+                { IpcMessageTypes.DeleteConversation, typeof(DeleteConversationRequestPayload) },
+                { IpcMessageTypes.ConversationDeleted, typeof(DeleteConversationResponsePayload) },
+                { IpcMessageTypes.PersistenceWarning, typeof(PersistenceWarningPayload) }
             };
 
         public static IpcEnvelope Create<TPayload>(

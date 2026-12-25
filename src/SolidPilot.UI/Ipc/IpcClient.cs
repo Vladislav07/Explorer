@@ -137,6 +137,66 @@ namespace SolidPilot.UI.Ipc
                 cancellationToken).ConfigureAwait(false);
         }
 
+        public Task<ConversationHistoryPayload> CreateConversationAsync(string conversationId, string modelId, CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<ConversationHistoryPayload>(
+                IpcMessageTypes.CreateConversation,
+                Guid.NewGuid().ToString("N"),
+                new CreateConversationRequestPayload { ConversationId = conversationId, ModelId = modelId },
+                IpcMessageTypes.ConversationCreated,
+                TimeSpan.FromSeconds(15),
+                conversationId,
+                cancellationToken);
+        }
+
+        public Task<ListConversationsResponsePayload> ListConversationsAsync(CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<ListConversationsResponsePayload>(
+                IpcMessageTypes.ListConversations,
+                Guid.NewGuid().ToString("N"),
+                new ListConversationsRequestPayload { Limit = 200 },
+                IpcMessageTypes.ConversationListResponse,
+                TimeSpan.FromSeconds(15),
+                null,
+                cancellationToken);
+        }
+
+        public Task<ConversationHistoryPayload> GetConversationAsync(string conversationId, int? limit, CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<ConversationHistoryPayload>(
+                IpcMessageTypes.GetConversation,
+                Guid.NewGuid().ToString("N"),
+                new GetConversationRequestPayload { ConversationId = conversationId, Limit = limit },
+                IpcMessageTypes.ConversationDetails,
+                TimeSpan.FromSeconds(15),
+                conversationId,
+                cancellationToken);
+        }
+
+        public Task<RenameConversationResponsePayload> RenameConversationAsync(string conversationId, string title, CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<RenameConversationResponsePayload>(
+                IpcMessageTypes.RenameConversation,
+                Guid.NewGuid().ToString("N"),
+                new RenameConversationRequestPayload { ConversationId = conversationId, Title = title },
+                IpcMessageTypes.ConversationRenamed,
+                TimeSpan.FromSeconds(15),
+                conversationId,
+                cancellationToken);
+        }
+
+        public Task<DeleteConversationResponsePayload> DeleteConversationAsync(string conversationId, CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<DeleteConversationResponsePayload>(
+                IpcMessageTypes.DeleteConversation,
+                Guid.NewGuid().ToString("N"),
+                new DeleteConversationRequestPayload { ConversationId = conversationId },
+                IpcMessageTypes.ConversationDeleted,
+                TimeSpan.FromSeconds(15),
+                conversationId,
+                cancellationToken);
+        }
+
         public async Task SendChatCompletionAsync(
             ChatCompletionRequestPayload payload,
             string requestId,
@@ -345,6 +405,16 @@ namespace SolidPilot.UI.Ipc
                     return IpcMessageCodec.Create(messageType, requestId, (EmptyPayload)payload, conversationId);
                 case IpcMessageTypes.ValidateProviderRequest:
                     return IpcMessageCodec.Create(messageType, requestId, (ValidateProviderRequestPayload)payload, conversationId);
+                case IpcMessageTypes.CreateConversation:
+                    return IpcMessageCodec.Create(messageType, requestId, (CreateConversationRequestPayload)payload, conversationId);
+                case IpcMessageTypes.ListConversations:
+                    return IpcMessageCodec.Create(messageType, requestId, (ListConversationsRequestPayload)payload, conversationId);
+                case IpcMessageTypes.GetConversation:
+                    return IpcMessageCodec.Create(messageType, requestId, (GetConversationRequestPayload)payload, conversationId);
+                case IpcMessageTypes.RenameConversation:
+                    return IpcMessageCodec.Create(messageType, requestId, (RenameConversationRequestPayload)payload, conversationId);
+                case IpcMessageTypes.DeleteConversation:
+                    return IpcMessageCodec.Create(messageType, requestId, (DeleteConversationRequestPayload)payload, conversationId);
                 default:
                     throw new ArgumentException("Unsupported client request message type: " + messageType);
             }

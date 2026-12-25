@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Configuration;
+using SolidPilot.ApplicationHost.Persistence;
 
 namespace SolidPilot.ApplicationHost.Ipc
 {
@@ -18,12 +19,14 @@ namespace SolidPilot.ApplicationHost.Ipc
         private readonly CancellationTokenSource _hostShutdownCts;
         private readonly KimiProvider _llmProvider;
         private readonly KimiProviderOptions _kimiOptions;
+        private readonly ConversationPersistenceService _persistence;
 
         public IpcServer(
             string pipeName,
             CancellationTokenSource hostShutdownCts,
             KimiProvider llmProvider = null,
-            KimiProviderOptions kimiOptions = null)
+            KimiProviderOptions kimiOptions = null,
+            ConversationPersistenceService persistence = null)
         {
             if (string.IsNullOrWhiteSpace(pipeName))
             {
@@ -34,6 +37,7 @@ namespace SolidPilot.ApplicationHost.Ipc
             _hostShutdownCts = hostShutdownCts ?? throw new ArgumentNullException(nameof(hostShutdownCts));
             _llmProvider = llmProvider;
             _kimiOptions = kimiOptions;
+            _persistence = persistence;
         }
 
         public async Task RunAsync(CancellationToken shutdownToken)
@@ -97,7 +101,7 @@ namespace SolidPilot.ApplicationHost.Ipc
 
                     Console.WriteLine("[Host] Client connected.");
 
-                    var session = new IpcClientSession(serverStream, _hostShutdownCts, _llmProvider, _kimiOptions);
+                    var session = new IpcClientSession(serverStream, _hostShutdownCts, _llmProvider, _kimiOptions, _persistence);
                     try
                     {
                         await session.RunAsync(shutdownToken).ConfigureAwait(false);

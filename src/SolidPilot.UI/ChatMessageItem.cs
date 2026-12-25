@@ -18,6 +18,9 @@ namespace SolidPilot.UI
         // Retained for multi-turn Preserved Thinking; not shown as answer text.
         public string ReasoningContent { get; set; }
 
+        // Local formatted time display (HH:mm or dd.MM HH:mm for older days).
+        public string TimeDisplay { get; set; }
+
         public string HeaderText
         {
             get => _headerText;

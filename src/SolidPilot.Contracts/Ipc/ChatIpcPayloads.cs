@@ -58,6 +58,13 @@ namespace SolidPilot.Contracts.Ipc
 
         [DataMember(Order = 6, EmitDefaultValue = false)]
         public string ReasoningEffort { get; set; }
+
+        // Additive optional fields for Host-owned SQLite persistence (default false/null keeps legacy behavior).
+        [DataMember(Order = 7, EmitDefaultValue = false)]
+        public bool PersistToHistory { get; set; }
+
+        [DataMember(Order = 8, EmitDefaultValue = false)]
+        public string UserMessage { get; set; }
     }
 
     [DataContract(Namespace = "urn:solidpilot:ipc")]

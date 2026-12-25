@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -14,13 +15,14 @@ namespace SolidPilot.UI
 {
     public partial class MainWindow : Window
     {
-        private const int MaxUiHistoryMessages = 20;
-
         private readonly string _pipeName = IpcDefaults.PipeName;
         private readonly HostProcessManager _hostManager = new HostProcessManager();
         private readonly IpcClient _ipc = new IpcClient();
         private readonly ObservableCollection<ChatMessageItem> _chatItems = new ObservableCollection<ChatMessageItem>();
-        private string _uiConversationId = Guid.NewGuid().ToString("N");
+        private readonly ObservableCollection<ConversationListItem> _conversationItems = new ObservableCollection<ConversationListItem>();
+        private string _uiConversationId;
+        private bool _suppressConversationSelection;
+        private bool _terminalPersistenceError;
 
         private string _activeOperationId;
         private bool _busyLifecycle;
@@ -38,6 +40,7 @@ namespace SolidPilot.UI
             InitializeComponent();
 
             MessagesListBox.ItemsSource = _chatItems;
+            ConversationsListBox.ItemsSource = _conversationItems;
             ChatModelComboBox.Items.Add("kimi-k3.1-pro");
             ChatModelComboBox.SelectedIndex = 0;
 
@@ -366,46 +369,34 @@ namespace SolidPilot.UI
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(_uiConversationId))
+            {
+                bool created = await CreateNewConversationCoreAsync();
+                if (!created) return;
+            }
+
             string model = ChatModelComboBox.SelectedItem as string;
             if (string.IsNullOrWhiteSpace(model)) model = "kimi-k3.1-pro";
 
-            // Build bounded history from completed non-error turns of the current in-memory session.
-            var context = new List<ChatMessageDto>();
-            int nonEmptyTurns = 0;
-            for (int i = _chatItems.Count - 1; i >= 0 && nonEmptyTurns < MaxUiHistoryMessages; i--)
-            {
-                ChatMessageItem item = _chatItems[i];
-                if (item == null || string.IsNullOrWhiteSpace(item.ContentText)) continue;
-                if (item.StatusKind != "Complete" && !(item.StatusKind == "Cancelled" && item.ContentText.Length > 0)) continue;
-                string role = item.Role == "user" ? "user" : (item.Role == "assistant" ? "assistant" : null);
-                if (role == null) continue;
-
-                context.Insert(0, new ChatMessageDto
-                {
-                    Role = role,
-                    Content = item.ContentText,
-                    ReasoningContent = role == "assistant" ? item.ReasoningContent : null
-                });
-                nonEmptyTurns++;
-            }
-
-            context.Add(new ChatMessageDto { Role = "user", Content = userText });
-
+            // Host loads bounded context from SQLite — UI sends only the new user message and ConversationId.
+            string timeNow = DateTime.Now.ToString("HH:mm");
             var userItem = new ChatMessageItem
             {
                 Role = "user",
-                HeaderText = "Вы",
+                TimeDisplay = timeNow,
+                HeaderText = "Вы · " + timeNow,
                 HeaderColor = "#1565C0",
                 BubbleBackground = "#E3F2FD",
                 ContentText = userText,
-                StatusKind = "Complete"
+                StatusKind = "Completed"
             };
             _chatItems.Add(userItem);
 
             var aiItem = new ChatMessageItem
             {
                 Role = "assistant",
-                HeaderText = "KIMI.AI — генерация...",
+                TimeDisplay = timeNow,
+                HeaderText = "KIMI.AI — генерация... · " + timeNow,
                 HeaderColor = "#2E7D32",
                 BubbleBackground = "#FFFFFF",
                 ContentText = string.Empty,
@@ -419,6 +410,7 @@ namespace SolidPilot.UI
             _streamingChatItem = aiItem;
             _streamingChunkCount = 0;
             _chatCancelPending = false;
+            _terminalPersistenceError = false;
             InputTextBox.Text = string.Empty;
 
             GenerationStatusText.Text = "Генерация ответа (модель " + model + ")...";
@@ -429,13 +421,15 @@ namespace SolidPilot.UI
             {
                 var requestPayload = new ChatCompletionRequestPayload
                 {
-                    Messages = context,
+                    Messages = new List<ChatMessageDto>(),
                     Model = model,
                     Stream = StreamModeCheckBox.IsChecked == true,
-                    SystemPrompt = "Ты — инженерный ассистент SolidPilot. Отвечай точно, понятно и по делу."
+                    SystemPrompt = "Ты — инженерный ассистент SolidPilot. Отвечай точно, понятно и по делу.",
+                    PersistToHistory = true,
+                    UserMessage = userText
                 };
 
-                Log("→ ChatCompletionRequest (model=" + model + ", stream=" + requestPayload.Stream + ", сообщений в контексте=" + context.Count + ")");
+                Log("→ ChatCompletionRequest (model=" + model + ", stream=" + requestPayload.Stream + ", persist=SQLite, сообщение пользователя в Host)");
                 await _ipc.SendChatCompletionAsync(requestPayload, requestId, _uiConversationId, CancellationToken.None);
             }
             catch (Exception ex)
@@ -477,18 +471,434 @@ namespace SolidPilot.UI
             }
         }
 
-        private void NewChatButton_Click(object sender, RoutedEventArgs e)
+        private async void NewChatButton_Click(object sender, RoutedEventArgs e)
+        {
+            await CreateNewConversationSafeAsync();
+        }
+
+        // ---------------- Persistent conversations sidebar management ----------------
+
+        private string SelectedModelForNewConversation()
+        {
+            return (ChatModelComboBox.SelectedItem as string) ?? "kimi-k3.1-pro";
+        }
+
+        private async void NewConversationButton_Click(object sender, RoutedEventArgs e)
+        {
+            await CreateNewConversationSafeAsync();
+        }
+
+        private async Task CreateNewConversationSafeAsync()
+        {
+            try
+            {
+                await CreateNewConversationCoreAsync();
+            }
+            catch (Exception ex)
+            {
+                ShowChatError("Не удалось создать диалог в истории Host: " + ex.Message);
+            }
+            finally
+            {
+                UpdateButtons();
+            }
+        }
+
+        private async Task<bool> CreateNewConversationCoreAsync()
         {
             if (_activeChatRequestId != null)
             {
+                GenerationStatusText.Text = "Сначала дождитесь завершения или остановите текущую генерацию.";
+                return false;
+            }
+
+            await EnsureHostAndConnectionAsync();
+            string newId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+            string model = SelectedModelForNewConversation();
+
+            ConversationHistoryPayload page = await _ipc.CreateConversationAsync(newId, model, CancellationToken.None);
+            await RefreshConversationsListItemsOnlyAsync();
+
+            _uiConversationId = page.Conversation.ConversationId;
+            _suppressConversationSelection = true;
+            try
+            {
+                SelectConversationInListById(_uiConversationId);
+            }
+            finally
+            {
+                _suppressConversationSelection = false;
+            }
+
+            ApplyHistoryPageToChatItems(page, clearExisting: true);
+            RenameTitleTextBox.Text = page.Conversation.Title;
+            HideChatError();
+            GenerationStatusText.Text = "Создан новый диалог в истории Host (SQLite).";
+            Log("Создан персистентный диалог " + ShortId(_uiConversationId) + ".");
+            UpdateButtons();
+            return true;
+        }
+
+        private async Task LoadConversationsAndOpenInitialAsync()
+        {
+            var list = await _ipc.ListConversationsAsync(CancellationToken.None);
+            _suppressConversationSelection = true;
+            try
+            {
+                _conversationItems.Clear();
+                foreach (var c in list.Conversations) _conversationItems.Add(MapConversationItem(c));
+            }
+            finally
+            {
+                _suppressConversationSelection = false;
+            }
+
+            bool currentStillExists = !string.IsNullOrWhiteSpace(_uiConversationId) && ContainsConversationId(_uiConversationId);
+            if (currentStillExists && _activeChatRequestId == null)
+            {
+                await OpenConversationByIdAsync(_uiConversationId);
                 return;
             }
 
-            _chatItems.Clear();
-            _uiConversationId = Guid.NewGuid().ToString("N");
-            HideChatError();
-            GenerationStatusText.Text = "Новый диалог в памяти (прежняя история очищена; SQLite пока не подключён).";
+            if (list.Conversations.Count > 0)
+            {
+                string targetId = list.Conversations[0].ConversationId;
+                await OpenConversationByIdAsync(targetId);
+            }
+            else
+            {
+                await CreateNewConversationCoreAsync();
+            }
         }
+
+        private async Task SafeRefreshConversationsSidebarAsync()
+        {
+            try
+            {
+                if (_closing || !_ipc.IsConnected) return;
+                await RefreshConversationsListItemsOnlyAsync();
+            }
+            catch (Exception ex)
+            {
+                Log("Не удалось обновить список диалогов: " + ex.Message);
+            }
+        }
+
+        private async Task RefreshConversationsListItemsOnlyAsync()
+        {
+            var list = await _ipc.ListConversationsAsync(CancellationToken.None);
+            _suppressConversationSelection = true;
+            try
+            {
+                var existingById = new Dictionary<string, ConversationListItem>(StringComparer.Ordinal);
+                foreach (var item in _conversationItems) existingById[item.ConversationId] = item;
+
+                for (int i = _conversationItems.Count - 1; i >= 0; i--)
+                {
+                    bool found = false;
+                    foreach (var c in list.Conversations)
+                    {
+                        if (c.ConversationId == _conversationItems[i].ConversationId) { found = true; break; }
+                    }
+                    if (!found) _conversationItems.RemoveAt(i);
+                }
+
+                int targetIndex = 0;
+                foreach (var c in list.Conversations)
+                {
+                    ConversationListItem item;
+                    if (!existingById.TryGetValue(c.ConversationId, out item) || !_conversationItems.Contains(item))
+                    {
+                        item = MapConversationItem(c);
+                        _conversationItems.Insert(Math.Min(targetIndex, _conversationItems.Count), item);
+                    }
+                    else
+                    {
+                        item.Title = c.Title;
+                        item.Subtitle = BuildConversationSubtitle(c);
+                    }
+
+                    int currentIdx = _conversationItems.IndexOf(item);
+                    if (currentIdx != targetIndex && currentIdx >= 0)
+                    {
+                        _conversationItems.Move(currentIdx, targetIndex);
+                    }
+
+                    targetIndex++;
+                }
+
+                SelectConversationInListById(_uiConversationId);
+            }
+            finally
+            {
+                _suppressConversationSelection = false;
+            }
+        }
+
+        private async Task OpenConversationByIdAsync(string conversationId)
+        {
+            var page = await _ipc.GetConversationAsync(conversationId, 50, CancellationToken.None);
+            _uiConversationId = page.Conversation.ConversationId;
+            ApplyHistoryPageToChatItems(page, clearExisting: true);
+            RenameTitleTextBox.Text = page.Conversation.Title;
+
+            if (!string.IsNullOrEmpty(page.Conversation.LastModel) && ChatModelComboBox.Items.Contains(page.Conversation.LastModel))
+            {
+                ChatModelComboBox.SelectedItem = page.Conversation.LastModel;
+            }
+
+            _suppressConversationSelection = true;
+            try
+            {
+                SelectConversationInListById(_uiConversationId);
+            }
+            finally
+            {
+                _suppressConversationSelection = false;
+            }
+
+            HideChatError();
+            GenerationStatusText.Text = "Открыт диалог «" + page.Conversation.Title + "»: сообщений " +
+                page.Messages.Count + " из " + page.TotalMessages + (page.HasMore ? " (показаны последние)" : string.Empty);
+            Log("Открыт диалог из SQLite Host " + ShortId(_uiConversationId) + " (сообщений " + page.Messages.Count + ").");
+        }
+
+        private async void ConversationsListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_suppressConversationSelection || _closing) return;
+            var selected = ConversationsListBox.SelectedItem as ConversationListItem;
+            if (selected == null) return;
+            if (selected.ConversationId == _uiConversationId) return;
+
+            if (_activeChatRequestId != null)
+            {
+                GenerationStatusText.Text = "Переключение диалога заблокировано во время генерации — дождитесь ответа или нажмите «Остановить».";
+                _suppressConversationSelection = true;
+                try
+                {
+                    SelectConversationInListById(_uiConversationId);
+                }
+                finally
+                {
+                    _suppressConversationSelection = false;
+                }
+                return;
+            }
+
+            try
+            {
+                await OpenConversationByIdAsync(selected.ConversationId);
+            }
+            catch (Exception ex)
+            {
+                ShowChatError("Не удалось открыть диалог: " + ex.Message);
+            }
+        }
+
+        private async void RenameConversationButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(_uiConversationId))
+                {
+                    ShowChatError("Сначала выберите диалог для переименования.");
+                    return;
+                }
+
+                string title = RenameTitleTextBox.Text ?? string.Empty;
+                RenameConversationResponsePayload res = await _ipc.RenameConversationAsync(_uiConversationId, title, CancellationToken.None);
+                RenameTitleTextBox.Text = res.Conversation.Title;
+                foreach (var item in _conversationItems)
+                {
+                    if (item.ConversationId == res.Conversation.ConversationId) item.Title = res.Conversation.Title;
+                }
+
+                HideChatError();
+                GenerationStatusText.Text = "Заголовок диалога обновлён: «" + res.Conversation.Title + "»";
+                Log("Диалог " + ShortId(_uiConversationId) + " переименован.");
+            }
+            catch (Exception ex)
+            {
+                ShowChatError("Ошибка переименования: " + ex.Message);
+            }
+        }
+
+        private async void DeleteConversationButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(_uiConversationId))
+                {
+                    ShowChatError("Нет выбранного диалога для удаления.");
+                    return;
+                }
+
+                if (_activeChatRequestId != null)
+                {
+                    GenerationStatusText.Text = "Сначала остановите генерацию перед удалением диалога.";
+                    ShowChatError("Удаление диалога во время активной генерации запрещено. Нажмите «Остановить».");
+                    return;
+                }
+
+                string targetId = _uiConversationId;
+                MessageBoxResult confirm = MessageBox.Show(
+                    this,
+                    "Удалить выбранный диалог вместе со всей его историей из локальной базы SQLite?\nЭто действие нельзя отменить.",
+                    "Подтверждение удаления диалога",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (confirm != MessageBoxResult.Yes)
+                {
+                    GenerationStatusText.Text = "Удаление диалога отменено пользователем.";
+                    return;
+                }
+
+                await _ipc.DeleteConversationAsync(targetId, CancellationToken.None);
+                Log("Диалог " + ShortId(targetId) + " удалён из SQLite через Host.");
+
+                var list = await _ipc.ListConversationsAsync(CancellationToken.None);
+                if (list.Conversations.Count > 0)
+                {
+                    await RefreshConversationsListItemsOnlyAsync();
+                    await OpenConversationByIdAsync(list.Conversations[0].ConversationId);
+                }
+                else
+                {
+                    await CreateNewConversationCoreAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowChatError("Ошибка удаления диалога: " + ex.Message);
+            }
+        }
+
+        private void ApplyHistoryPageToChatItems(ConversationHistoryPayload page, bool clearExisting)
+        {
+            if (clearExisting) _chatItems.Clear();
+            foreach (var m in page.Messages)
+            {
+                _chatItems.Add(MapStoredMessage(m));
+            }
+
+            MessagesListBox.Items.Refresh();
+        }
+
+        private static ChatMessageItem MapStoredMessage(ConversationMessageDto m)
+        {
+            string time = FormatLocalTime(m.CreatedUtc);
+            string label;
+            string color;
+            string bg = "#FFFFFF";
+
+            if (m.Role == "user")
+            {
+                label = "Вы";
+                color = "#1565C0";
+                bg = "#E3F2FD";
+            }
+            else
+            {
+                switch (m.Status)
+                {
+                    case "Completed":
+                        label = "KIMI.AI";
+                        color = "#2E7D32";
+                        break;
+                    case "Cancelled":
+                        label = "KIMI.AI — генерация отменена";
+                        color = "#EF6C00";
+                        break;
+                    case "Interrupted":
+                        label = "KIMI.AI — поток прерван (частичный ответ)";
+                        color = "#D84315";
+                        bg = "#FFF8E1";
+                        break;
+                    case "Failed":
+                        label = "KIMI.AI — ошибка (" + (m.ErrorCategory ?? "Failed") + ")";
+                        color = "#C62828";
+                        bg = "#FFF8E1";
+                        break;
+                    default:
+                        label = "KIMI.AI — генерация...";
+                        color = "#2E7D32";
+                        break;
+                }
+            }
+
+            return new ChatMessageItem
+            {
+                Role = m.Role,
+                TimeDisplay = time,
+                HeaderText = label + " · " + time,
+                HeaderColor = color,
+                BubbleBackground = bg,
+                ContentText = m.Content ?? string.Empty,
+                ReasoningContent = m.ReasoningContent,
+                StatusKind = m.Status
+            };
+        }
+
+        private static ConversationListItem MapConversationItem(ConversationSummaryDto c)
+        {
+            return new ConversationListItem
+            {
+                ConversationId = c.ConversationId,
+                Title = c.Title,
+                Subtitle = BuildConversationSubtitle(c)
+            };
+        }
+
+        private static string BuildConversationSubtitle(ConversationSummaryDto c)
+        {
+            string dt = FormatShortDate(c.UpdatedUtc);
+            string model = string.IsNullOrEmpty(c.LastModel) ? string.Empty : " · " + c.LastModel;
+            return dt + " · сообщ.: " + c.MessageCount + model;
+        }
+
+        private static string FormatLocalTime(string utcIso)
+        {
+            if (DateTimeOffset.TryParse(utcIso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset dto))
+            {
+                return dto.ToLocalTime().ToString("HH:mm");
+            }
+
+            return string.Empty;
+        }
+
+        private static string FormatShortDate(string utcIso)
+        {
+            if (DateTimeOffset.TryParse(utcIso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset dto))
+            {
+                return dto.ToLocalTime().ToString("dd.MM HH:mm");
+            }
+
+            return string.Empty;
+        }
+
+        private bool ContainsConversationId(string id)
+        {
+            foreach (var item in _conversationItems)
+            {
+                if (item.ConversationId == id) return true;
+            }
+            return false;
+        }
+
+        private void SelectConversationInListById(string id)
+        {
+            foreach (var item in _conversationItems)
+            {
+                if (item.ConversationId == id)
+                {
+                    ConversationsListBox.SelectedItem = item;
+                    return;
+                }
+            }
+        }
+
+
 
         private void ChatModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -545,6 +955,15 @@ namespace SolidPilot.UI
                 IpcStatusText.Text = "Подключено";
                 Log("IPC подключение установлено.");
                 await RefreshApiKeyStatusAsync();
+                try
+                {
+                    await LoadConversationsAndOpenInitialAsync();
+                }
+                catch (Exception ex)
+                {
+                    Log("Ошибка загрузки списка диалогов из Host: " + ex.Message);
+                    ShowChatError("Не удалось загрузить историю диалогов: " + ex.Message);
+                }
             }
         }
 
@@ -660,6 +1079,16 @@ namespace SolidPilot.UI
                     {
                         HandleChatFailed(envelope);
                     }
+                    else if (envelope.MessageType == IpcMessageTypes.PersistenceWarning)
+                    {
+                        var pw = IpcMessageCodec.GetPayload<PersistenceWarningPayload>(envelope);
+                        Log("← Предупреждение персистентности [" + (pw.ErrorCategory ?? "") + "]: " + pw.Message);
+                        if (pw.ErrorCategory == null || pw.ErrorCategory.IndexOf("Checkpoint", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            _terminalPersistenceError = true;
+                        }
+                        ShowChatError("Хранение истории: " + pw.Message);
+                    }
                 }
                 catch (IpcProtocolException ex)
                 {
@@ -686,6 +1115,7 @@ namespace SolidPilot.UI
             if (p.Sequence <= 1)
             {
                 Log("← Первый фрагмент потокового ответа (модель " + (p.Model ?? "?") + ")");
+                _ = SafeRefreshConversationsSidebarAsync();
             }
 
             MessagesListBox.ScrollIntoView(_streamingChatItem);
@@ -704,17 +1134,19 @@ namespace SolidPilot.UI
                 if (!string.IsNullOrEmpty(p.FullContent)) _streamingChatItem.ContentText = p.FullContent;
                 _streamingChatItem.ReasoningContent = p.ReasoningContent;
 
+                string doneTime = DateTime.Now.ToString("HH:mm");
+                _streamingChatItem.TimeDisplay = doneTime;
                 if (p.Outcome == ChatOutcomes.Cancelled)
                 {
                     _streamingChatItem.StatusKind = "Cancelled";
-                    _streamingChatItem.HeaderText = "KIMI.AI — генерация отменена";
+                    _streamingChatItem.HeaderText = "KIMI.AI — генерация отменена · " + doneTime;
                     _streamingChatItem.HeaderColor = "#EF6C00";
                     GenerationStatusText.Text = "Генерация отменена (фрагментов до отмены: " + _streamingChunkCount + ")";
                 }
                 else
                 {
-                    _streamingChatItem.StatusKind = "Complete";
-                    _streamingChatItem.HeaderText = "KIMI.AI";
+                    _streamingChatItem.StatusKind = "Completed";
+                    _streamingChatItem.HeaderText = "KIMI.AI · " + doneTime;
                     GenerationStatusText.Text = "Готово (" + (p.FinishReason ?? "stop") + ")" +
                         (p.TotalTokens.HasValue
                             ? ", токены prompt/completion/total = " + p.PromptTokens + "/" + p.CompletionTokens + "/" + p.TotalTokens
@@ -722,11 +1154,14 @@ namespace SolidPilot.UI
                 }
             }
 
+            if (p.Outcome == ChatOutcomes.Completed && !_terminalPersistenceError) HideChatError();
+            _terminalPersistenceError = false;
             Log("← Ответ завершён: Outcome=" + p.Outcome + ", символов=" + (p.FullContent != null ? p.FullContent.Length : 0) +
                 (p.TotalTokens.HasValue ? ", totalTokens=" + p.TotalTokens.Value : ""));
             GenerationProgressBar.Visibility = Visibility.Collapsed;
             ClearActiveChatState();
             UpdateButtons();
+            _ = SafeRefreshConversationsSidebarAsync();
         }
 
         private void HandleChatFailed(IpcEnvelope envelope)
@@ -746,11 +1181,13 @@ namespace SolidPilot.UI
                 if (_streamingChatItem != null)
                 {
                     if (!string.IsNullOrEmpty(p.PartialContent)) _streamingChatItem.ContentText = p.PartialContent;
-                    _streamingChatItem.StatusKind = "Failed";
                     bool interrupted = p.Category == LlmErrorCategoryNames.StreamInterrupted;
+                    _streamingChatItem.StatusKind = interrupted ? "Interrupted" : "Failed";
+                    string failTime = DateTime.Now.ToString("HH:mm");
+                    _streamingChatItem.TimeDisplay = failTime;
                     _streamingChatItem.HeaderText = interrupted
-                        ? "KIMI.AI — поток прерван (показана полученная часть)" + (string.IsNullOrEmpty(p.PartialContent) ? " — данных не получено" : string.Empty)
-                        : "KIMI.AI — ошибка (" + p.Category + ")";
+                        ? "KIMI.AI — поток прерван (показана полученная часть)" + (string.IsNullOrEmpty(p.PartialContent) ? " — данных не получено" : string.Empty) + " · " + failTime
+                        : "KIMI.AI — ошибка (" + p.Category + ") · " + failTime;
                     _streamingChatItem.HeaderColor = "#C62828";
                     _streamingChatItem.BubbleBackground = "#FFF8E1";
                 }
@@ -759,6 +1196,7 @@ namespace SolidPilot.UI
                 GenerationProgressBar.Visibility = Visibility.Collapsed;
                 ClearActiveChatState();
                 UpdateButtons();
+                _ = SafeRefreshConversationsSidebarAsync();
             }
         }
 
@@ -771,8 +1209,8 @@ namespace SolidPilot.UI
         {
             if (_streamingChatItem != null)
             {
-                _streamingChatItem.StatusKind = "Failed";
-                _streamingChatItem.HeaderText = "KIMI.AI — генерация прервана (потеряно соединение)";
+                _streamingChatItem.StatusKind = "Interrupted";
+                _streamingChatItem.HeaderText = "KIMI.AI — генерация прервана (потеряно соединение) · " + DateTime.Now.ToString("HH:mm");
                 _streamingChatItem.HeaderColor = "#C62828";
                 _streamingChatItem.BubbleBackground = "#FFF8E1";
             }
@@ -915,6 +1353,9 @@ namespace SolidPilot.UI
             SendMessageButton.IsEnabled = chatIdle && !_busyLifecycle;
             CancelGenerationButton.IsEnabled = !chatIdle && !_chatCancelPending;
             NewChatButton.IsEnabled = chatIdle;
+            NewConversationButton.IsEnabled = chatIdle;
+            DeleteConversationButton.IsEnabled = chatIdle;
+            RenameConversationButton.IsEnabled = !_busyLifecycle;
             SaveApiKeyButton.IsEnabled = !_busyLifecycle;
             DeleteApiKeyButton.IsEnabled = !_busyLifecycle;
         }

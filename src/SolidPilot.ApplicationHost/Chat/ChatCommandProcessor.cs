@@ -8,8 +8,11 @@ using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.ApplicationHost.Diagnostics;
 using SolidPilot.ApplicationHost.Security;
+using SolidPilot.ApplicationHost.Persistence;
+using Microsoft.Data.Sqlite;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Core.AI;
+using SolidPilot.Core.Conversations;
 
 namespace SolidPilot.ApplicationHost.Chat
 {
@@ -19,13 +22,18 @@ namespace SolidPilot.ApplicationHost.Chat
     /// </summary>
     public sealed class ChatCommandProcessor
     {
+        private const int CheckpointIntervalMs = 500;
+        private const int CheckpointNewCharsThreshold = 4096; // ~4 KB of newly accumulated text
+
         private readonly KimiProvider _kimiProvider;
         private readonly KimiProviderOptions _options;
+        private readonly ConversationPersistenceService _persistence;
 
-        public ChatCommandProcessor(KimiProvider kimiProvider, KimiProviderOptions options)
+        public ChatCommandProcessor(KimiProvider kimiProvider, KimiProviderOptions options, ConversationPersistenceService persistence = null)
         {
             _kimiProvider = kimiProvider ?? throw new ArgumentNullException(nameof(kimiProvider));
             _options = options ?? throw new ArgumentNullException(nameof(options));
+            _persistence = persistence;
         }
 
         // NEVER log 'envelope.Payload' of SetApiKeyRequest: it contains the secret.
@@ -230,34 +238,46 @@ namespace SolidPilot.ApplicationHost.Chat
             CancellationToken sessionToken,
             Func<IpcEnvelope, Task> sendAsync,
             Func<string, CancellationTokenSource, bool> tryRegisterOperation,
-            Action<string, CancellationTokenSource> unregisterOperation)
+            Action<string, CancellationTokenSource> unregisterOperation,
+            Func<string, bool> tryConsumeUserCancellation = null)
         {
             string requestId = envelope.RequestId;
             string model = _options.DefaultModelId;
 
-            // Parse & validate synchronously (first await happens inside, but we return a tracked task and
-            // handle validation errors here as ChatCompletionFailed so UI always gets a chat terminal).
-            LlmCompletionRequest llmRequest;
-            bool streamMode;
+            ChatCompletionRequestPayload payload;
             try
             {
-                ChatCompletionRequestPayload payload = IpcMessageCodec.GetPayload<ChatCompletionRequestPayload>(envelope);
-                streamMode = payload.Stream;
+                payload = IpcMessageCodec.GetPayload<ChatCompletionRequestPayload>(envelope);
                 model = string.IsNullOrWhiteSpace(payload.Model) ? _options.DefaultModelId : SanitizeModelId(payload.Model);
-                llmRequest = BuildContextRequest(payload, model);
             }
-            catch (Exception ex) when (ex is IpcProtocolException || ex is LlmProviderException || ex is ArgumentException)
+            catch (Exception ex) when (ex is IpcProtocolException || ex is ArgumentException)
             {
-                string message = ex.Message;
-                string category = ex is LlmProviderException lex ? lex.Category.ToString() : LlmErrorCategory.InvalidRequest.ToString();
                 await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
                     IpcMessageTypes.ChatCompletionFailed,
                     requestId,
-                    new ChatCompletionFailedPayload { Category = category, Message = message, PartialContent = null },
+                    new ChatCompletionFailedPayload { Category = LlmErrorCategory.InvalidRequest.ToString(), Message = ex.Message },
                     envelope.ConversationId)).ConfigureAwait(false);
                 return;
             }
 
+            bool persisted = payload.PersistToHistory;
+            bool streamMode = payload.Stream;
+
+            if (persisted && _persistence == null)
+            {
+                await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                    IpcMessageTypes.ChatCompletionFailed,
+                    requestId,
+                    new ChatCompletionFailedPayload
+                    {
+                        Category = "StorageUnavailable",
+                        Message = "Локальное хранилище истории SQLite недоступно в Application Host. Проверьте состояние файла истории и перезапустите Host."
+                    },
+                    envelope.ConversationId)).ConfigureAwait(false);
+                return;
+            }
+
+            // Register operation before writing DB turn so in-memory duplicate RequestId never creates orphan rows.
             var operationCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
             if (!tryRegisterOperation(requestId, operationCts))
             {
@@ -268,16 +288,121 @@ namespace SolidPilot.ApplicationHost.Chat
                     new ChatCompletionFailedPayload
                     {
                         Category = "DuplicateRequestId",
-                        Message = "Запрос с таким RequestId уже выполняется.",
-                        PartialContent = null
+                        Message = "Запрос с таким RequestId уже выполняется."
                     },
                     envelope.ConversationId)).ConfigureAwait(false);
                 return;
             }
 
+            LlmCompletionRequest llmRequest = null;
+            string assistantMessageId = null;
+
+            try
+            {
+                if (persisted)
+                {
+                    if (string.IsNullOrWhiteSpace(envelope.ConversationId))
+                    {
+                        await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                            IpcMessageTypes.ChatCompletionFailed,
+                            requestId,
+                            new ChatCompletionFailedPayload
+                            {
+                                Category = "ConversationNotFound",
+                                Message = "Для сохраняемого сообщения необходим ConversationId существующего диалога в Envelope."
+                            },
+                            envelope.ConversationId)).ConfigureAwait(false);
+                        return;
+                    }
+
+                    ConversationTurnStart turn;
+                    try
+                    {
+                        turn = await _persistence.BeginTurnAsync(
+                            envelope.ConversationId, payload.UserMessage, model, requestId, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (ConversationPersistenceException cpe)
+                    {
+                        await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                            IpcMessageTypes.ChatCompletionFailed,
+                            requestId,
+                            new ChatCompletionFailedPayload { Category = cpe.Code, Message = cpe.Message },
+                            envelope.ConversationId)).ConfigureAwait(false);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        int? code = ex is SqliteException se ? (int?)se.SqliteErrorCode : null;
+                        DiagnosticLogger.Write("begin_turn_sqlite_error", ex.GetType().Name, code, null);
+                        await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                            IpcMessageTypes.ChatCompletionFailed,
+                            requestId,
+                            new ChatCompletionFailedPayload
+                            {
+                                Category = "StorageError",
+                                Message = "Не удалось сохранить сообщение в локальную историю SQLite. Обращение к модели не выполнялось."
+                            },
+                            envelope.ConversationId)).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (!turn.Success)
+                    {
+                        await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                            IpcMessageTypes.ChatCompletionFailed,
+                            requestId,
+                            new ChatCompletionFailedPayload { Category = turn.ErrorCode, Message = turn.ErrorMessage },
+                            envelope.ConversationId)).ConfigureAwait(false);
+                        return;
+                    }
+
+                    assistantMessageId = turn.AssistantMessageId;
+
+                    // Context is loaded from SQLite on Host with the single Host MaxContextMessages policy.
+                    List<LlmMessage> history = await _persistence.GetModelContextAsync(
+                        envelope.ConversationId, _options.MaxContextMessages, CancellationToken.None).ConfigureAwait(false);
+
+                    var messages = new List<LlmMessage>(history.Count + 1);
+                    if (!string.IsNullOrWhiteSpace(payload.SystemPrompt))
+                    {
+                        messages.Add(new LlmMessage { Role = LlmRoles.System, Content = payload.SystemPrompt });
+                    }
+                    messages.AddRange(history);
+
+                    llmRequest = new LlmCompletionRequest
+                    {
+                        Model = model,
+                        Messages = messages,
+                        MaxCompletionTokens = payload.MaxCompletionTokens.HasValue && payload.MaxCompletionTokens.Value > 0
+                            ? payload.MaxCompletionTokens
+                            : _options.MaxCompletionTokens,
+                        ReasoningEffort = string.IsNullOrWhiteSpace(payload.ReasoningEffort) ? _options.ReasoningEffort : payload.ReasoningEffort
+                    };
+                }
+                else
+                {
+                    llmRequest = BuildContextRequest(payload, model);
+                }
+            }
+            catch (Exception ex) when (ex is LlmProviderException || ex is ArgumentException)
+            {
+                await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                    IpcMessageTypes.ChatCompletionFailed,
+                    requestId,
+                    new ChatCompletionFailedPayload { Category = LlmErrorCategory.InvalidRequest.ToString(), Message = ex.Message },
+                    envelope.ConversationId)).ConfigureAwait(false);
+                unregisterOperation(requestId, operationCts);
+                operationCts.Dispose();
+                return;
+            }
+
             var fullContent = new StringBuilder();
+            var reasoningBuilder = new StringBuilder();
             int sequence = 0;
             string modelUsed = model;
+            long lastCheckpointTicks = Environment.TickCount64;
+            int lastCheckpointChars = 0;
+            bool checkpointWarned = false;
 
             try
             {
@@ -285,7 +410,6 @@ namespace SolidPilot.ApplicationHost.Chat
                 {
                     string finishReason = null;
                     LlmUsage usage = null;
-                    string reasoningContent = null;
                     bool completedEventSeen = false;
 
                     IAsyncEnumerator<LlmStreamEvent> enumerator =
@@ -312,14 +436,49 @@ namespace SolidPilot.ApplicationHost.Chat
                                     },
                                     envelope.ConversationId)).ConfigureAwait(false);
                             }
+                            else if (ev.Type == LlmStreamEventType.ReasoningDelta)
+                            {
+                                // Accumulated and persisted to DB separately — never sent as answer text to UI.
+                                reasoningBuilder.Append(ev.ReasoningDelta);
+                            }
                             else if (ev.Type == LlmStreamEventType.Completed)
                             {
                                 completedEventSeen = true;
                                 finishReason = ev.FinishReason;
                                 usage = ev.Usage;
-                                reasoningContent = ev.ReasoningContent;
+                                if (!string.IsNullOrEmpty(ev.ReasoningContent)) reasoningBuilder.Clear().Append(ev.ReasoningContent);
                                 if (!string.IsNullOrEmpty(ev.Model)) modelUsed = ev.Model;
                                 break;
+                            }
+
+                            // Periodic cumulative checkpoint on the producer task itself (single-producer ordering:
+                            // no timer thread races with terminal finalization).
+                            if (persisted && ev.Type != LlmStreamEventType.Completed)
+                            {
+                                int currentChars = fullContent.Length + reasoningBuilder.Length;
+                                long nowTicks = Environment.TickCount64;
+                                long elapsedMs = nowTicks - lastCheckpointTicks;
+                                bool dueByTime = elapsedMs >= CheckpointIntervalMs && currentChars > lastCheckpointChars;
+                                bool dueBySize = (currentChars - lastCheckpointChars) >= CheckpointNewCharsThreshold;
+                                if ((dueByTime || dueBySize) && currentChars > 0)
+                                {
+                                    lastCheckpointTicks = nowTicks;
+                                    lastCheckpointChars = currentChars;
+                                    bool cpOk = await SafePersistDbAsync(
+                                        "checkpoint",
+                                        token => _persistence.SaveAssistantCheckpointAsync(
+                                            assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), token),
+                                        2500).ConfigureAwait(false);
+
+                                    if (!cpOk && !checkpointWarned)
+                                    {
+                                        checkpointWarned = true;
+                                        await SendPersistenceWarningAsync(
+                                            sendAsync, envelope,
+                                            "Не удалось выполнить периодическое сохранение частичного ответа в SQLite. Поток продолжается, повтор сохранения запланирован.",
+                                            "CheckpointError").ConfigureAwait(false);
+                                    }
+                                }
                             }
                         }
                     }
@@ -335,16 +494,37 @@ namespace SolidPilot.ApplicationHost.Chat
                             "Поток завершился без подтверждения завершения генерации.");
                     }
 
+                    string finalText = fullContent.ToString();
+                    string finalReasoning = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null;
+
+                    if (persisted)
+                    {
+                        bool saved = await SafePersistDbAsync(
+                            "complete",
+                            token => _persistence.CompleteAssistantAsync(
+                                assistantMessageId, finalText, finalReasoning, modelUsed, finishReason,
+                                usage?.PromptTokens, usage?.CompletionTokens, usage?.TotalTokens, token),
+                            3000).ConfigureAwait(false);
+
+                        if (!saved)
+                        {
+                            await SendPersistenceWarningAsync(
+                                sendAsync, envelope,
+                                "Ответ завершён, но не удалось финально сохранить его в историю SQLite. После перезапуска этот ответ может отсутствовать или отображаться как прерванный.",
+                                "FinalSaveError").ConfigureAwait(false);
+                        }
+                    }
+
                     await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
                         IpcMessageTypes.ChatCompletionCompleted,
                         requestId,
                         new ChatCompletionCompletedPayload
                         {
                             Outcome = ChatOutcomes.Completed,
-                            FullContent = fullContent.ToString(),
+                            FullContent = finalText,
                             FinishReason = finishReason,
                             Model = modelUsed,
-                            ReasoningContent = reasoningContent,
+                            ReasoningContent = finalReasoning,
                             PromptTokens = usage?.PromptTokens,
                             CompletionTokens = usage?.CompletionTokens,
                             TotalTokens = usage?.TotalTokens
@@ -355,7 +535,28 @@ namespace SolidPilot.ApplicationHost.Chat
                 {
                     LlmCompletionResponse response = await _kimiProvider.SendMessageAsync(llmRequest, operationCts.Token).ConfigureAwait(false);
                     fullContent.Append(response.Content);
+                    if (!string.IsNullOrEmpty(response.ReasoningContent)) reasoningBuilder.Clear().Append(response.ReasoningContent);
                     modelUsed = string.IsNullOrEmpty(response.Model) ? model : response.Model;
+                    string finalText = response.Content ?? string.Empty;
+                    string finalReasoning = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null;
+
+                    if (persisted)
+                    {
+                        bool saved = await SafePersistDbAsync(
+                            "complete_nonstream",
+                            token => _persistence.CompleteAssistantAsync(
+                                assistantMessageId, finalText, finalReasoning, modelUsed, response.FinishReason,
+                                response.Usage?.PromptTokens, response.Usage?.CompletionTokens, response.Usage?.TotalTokens, token),
+                            3000).ConfigureAwait(false);
+
+                        if (!saved)
+                        {
+                            await SendPersistenceWarningAsync(
+                                sendAsync, envelope,
+                                "Ответ получен, но не удалось сохранить его в историю SQLite.",
+                                "FinalSaveError").ConfigureAwait(false);
+                        }
+                    }
 
                     await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
                         IpcMessageTypes.ChatCompletionCompleted,
@@ -366,7 +567,7 @@ namespace SolidPilot.ApplicationHost.Chat
                             FullContent = response.Content,
                             FinishReason = response.FinishReason,
                             Model = modelUsed,
-                            ReasoningContent = response.ReasoningContent,
+                            ReasoningContent = finalReasoning,
                             PromptTokens = response.Usage?.PromptTokens,
                             CompletionTokens = response.Usage?.CompletionTokens,
                             TotalTokens = response.Usage?.TotalTokens
@@ -376,23 +577,85 @@ namespace SolidPilot.ApplicationHost.Chat
             }
             catch (OperationCanceledException) when (operationCts.IsCancellationRequested)
             {
-                // Cancellation from CancelRequest, session disconnect or Host shutdown.
-                DiagnosticLogger.Write("chat_cancelled", "Cancelled", null, "chunks=" + sequence);
-                await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
-                    IpcMessageTypes.ChatCompletionCompleted,
-                    requestId,
-                    new ChatCompletionCompletedPayload
+                bool explicitUserCancel = tryConsumeUserCancellation != null
+                    ? tryConsumeUserCancellation(requestId)
+                    : true;
+
+                DiagnosticLogger.Write("chat_cancelled", explicitUserCancel ? "Cancelled" : "Interrupted", null, "chunks=" + sequence);
+
+                if (persisted)
+                {
+                    if (explicitUserCancel)
                     {
-                        Outcome = ChatOutcomes.Cancelled,
-                        FullContent = fullContent.ToString(),
-                        FinishReason = "cancelled",
-                        Model = modelUsed
-                    },
-                    envelope.ConversationId)).ConfigureAwait(false);
+                        bool saved = await SafePersistDbAsync(
+                            "cancel",
+                            token => _persistence.CancelAssistantAsync(
+                                assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed, token),
+                            3000).ConfigureAwait(false);
+                        if (!saved)
+                        {
+                            await SendPersistenceWarningAsync(sendAsync, envelope,
+                                "Отмена выполнена, но сохранить частичный ответ в SQLite не удалось.", "CancelSaveError").ConfigureAwait(false);
+                        }
+
+                        await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                            IpcMessageTypes.ChatCompletionCompleted,
+                            requestId,
+                            new ChatCompletionCompletedPayload
+                            {
+                                Outcome = ChatOutcomes.Cancelled,
+                                FullContent = fullContent.ToString(),
+                                FinishReason = "cancelled",
+                                Model = modelUsed,
+                                ReasoningContent = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null
+                            },
+                            envelope.ConversationId)).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // Session disconnected or Host shutdown — finalize DB as Interrupted so next open sees partial text.
+                        await SafePersistDbAsync(
+                            "interrupt_on_session_end",
+                            token => _persistence.InterruptAssistantAsync(
+                                assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed,
+                                "Генерация остановлена (разрыв соединения или завершение Application Host)", token),
+                            2500).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                        IpcMessageTypes.ChatCompletionCompleted,
+                        requestId,
+                        new ChatCompletionCompletedPayload
+                        {
+                            Outcome = ChatOutcomes.Cancelled,
+                            FullContent = fullContent.ToString(),
+                            FinishReason = "cancelled",
+                            Model = modelUsed
+                        },
+                        envelope.ConversationId)).ConfigureAwait(false);
+                }
             }
             catch (LlmProviderException lex)
             {
                 DiagnosticLogger.Write("chat_failed", lex.Category.ToString(), lex.HttpStatusCode, lex.ProviderErrorType ?? "no-type");
+
+                if (persisted)
+                {
+                    bool saved = await SafePersistDbAsync(
+                        "fail_provider",
+                        token => _persistence.FailAssistantAsync(
+                            assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed,
+                            lex.Category.ToString(), lex.Message, token),
+                        3000).ConfigureAwait(false);
+                    if (!saved)
+                    {
+                        await SendPersistenceWarningAsync(sendAsync, envelope,
+                            "Ошибка генерации и ошибка сохранения частичного ответа в SQLite.", "ErrorSaveError").ConfigureAwait(false);
+                    }
+                }
+
                 await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
                     IpcMessageTypes.ChatCompletionFailed,
                     requestId,
@@ -409,13 +672,34 @@ namespace SolidPilot.ApplicationHost.Chat
             }
             catch (Exception ex) when (ex is System.IO.IOException || ex is ObjectDisposedException)
             {
-                // IPC pipe to UI broken: cancel provider HTTP request immediately via linked CTS.
+                // IPC pipe to UI broken: cancel provider HTTP request immediately and finalize DB row as Interrupted.
                 try { operationCts.Cancel(); } catch { }
                 DiagnosticLogger.Write("chat_ipc_send_broken", "StreamInterrupted", null, ex.GetType().Name);
+
+                if (persisted)
+                {
+                    await SafePersistDbAsync(
+                        "interrupt_on_ipc_broken",
+                        token => _persistence.InterruptAssistantAsync(
+                            assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed,
+                            "Соединение с UI разорвано во время генерации", token),
+                        2500).ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
                 DiagnosticLogger.Write("chat_unexpected", ex.GetType().Name, null, null);
+
+                if (persisted)
+                {
+                    await SafePersistDbAsync(
+                        "fail_unexpected",
+                        token => _persistence.FailAssistantAsync(
+                            assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed,
+                            LlmErrorCategory.HttpError.ToString(), "Непредвиденная ошибка обработки запроса к провайдеру.", token),
+                        3000).ConfigureAwait(false);
+                }
+
                 await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
                     IpcMessageTypes.ChatCompletionFailed,
                     requestId,
@@ -429,8 +713,59 @@ namespace SolidPilot.ApplicationHost.Chat
             }
             finally
             {
+                // Ensure cancellation marker never leaks even if cancelled after terminal branch finished.
+                tryConsumeUserCancellation?.Invoke(requestId);
                 unregisterOperation(requestId, operationCts);
                 operationCts.Dispose();
+            }
+        }
+
+        private async Task<bool> SafePersistDbAsync(
+            string operationName,
+            Func<CancellationToken, Task<bool>> writeFunc,
+            int timeoutMs)
+        {
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            {
+                try
+                {
+                    return await writeFunc(cts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!(ex is OutOfMemoryException))
+                {
+                    int? sqlCode = ex is SqliteException se ? (int?)se.SqliteErrorCode : null;
+                    // Never log conversation content — only operation label, exception type and numeric SQLite error code.
+                    DiagnosticLogger.Write("sqlite_stream_persist_failed", operationName + "/" + ex.GetType().Name, sqlCode, null);
+                    return false;
+                }
+            }
+        }
+
+        private static async Task SendPersistenceWarningAsync(
+            Func<IpcEnvelope, Task> sendAsync,
+            IpcEnvelope chatEnvelope,
+            string message,
+            string errorCategory)
+        {
+            try
+            {
+                // Envelope.RequestId of the warning frame is unique to avoid colliding with pending chat correlation;
+                // the related chat RequestId is carried inside PersistenceWarningPayload.RequestId.
+                await sendAsync(IpcMessageCodec.Create(
+                    IpcMessageTypes.PersistenceWarning,
+                    Guid.NewGuid().ToString("N"),
+                    new PersistenceWarningPayload
+                    {
+                        ConversationId = chatEnvelope.ConversationId,
+                        RequestId = chatEnvelope.RequestId,
+                        Message = message,
+                        ErrorCategory = errorCategory
+                    },
+                    chatEnvelope.ConversationId)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Pipe closed — warning logged already; never fail the chat operation on warning delivery.
             }
         }
 

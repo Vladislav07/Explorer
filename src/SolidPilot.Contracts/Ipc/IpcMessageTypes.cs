@@ -12,6 +12,11 @@ namespace SolidPilot.Contracts.Ipc
         public const string GetApiKeyStatusRequest = "GetApiKeyStatusRequest";
         public const string DeleteApiKeyRequest = "DeleteApiKeyRequest";
         public const string ValidateProviderRequest = "ValidateProviderRequest";
+        public const string CreateConversation = "CreateConversation";
+        public const string ListConversations = "ListConversations";
+        public const string GetConversation = "GetConversation";
+        public const string RenameConversation = "RenameConversation";
+        public const string DeleteConversation = "DeleteConversation";
 
         // Host -> UI
         public const string PingResponse = "PingResponse";
@@ -25,6 +30,12 @@ namespace SolidPilot.Contracts.Ipc
         public const string ChatCompletionFailed = "ChatCompletionFailed";
         public const string ApiKeyStatusResponse = "ApiKeyStatusResponse";
         public const string ProviderStatus = "ProviderStatus";
+        public const string ConversationCreated = "ConversationCreated";
+        public const string ConversationListResponse = "ConversationListResponse";
+        public const string ConversationDetails = "ConversationDetails";
+        public const string ConversationRenamed = "ConversationRenamed";
+        public const string ConversationDeleted = "ConversationDeleted";
+        public const string PersistenceWarning = "PersistenceWarning";
 
         public static bool IsKnown(string messageType)
         {
@@ -50,6 +61,17 @@ namespace SolidPilot.Contracts.Ipc
                 case ChatCompletionFailed:
                 case ApiKeyStatusResponse:
                 case ProviderStatus:
+                case CreateConversation:
+                case ListConversations:
+                case GetConversation:
+                case RenameConversation:
+                case DeleteConversation:
+                case ConversationCreated:
+                case ConversationListResponse:
+                case ConversationDetails:
+                case ConversationRenamed:
+                case ConversationDeleted:
+                case PersistenceWarning:
                     return true;
                 default:
                     return false;

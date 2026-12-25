@@ -1,9 +1,9 @@
 <Window x:Class="SolidPilot.UI.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="SolidPilot — AI Chat v0.1 (KIMI.AI)"
-        Width="1240" Height="780"
-        MinWidth="980" MinHeight="600"
+        Title="SolidPilot — AI Chat v0.1 (KIMI.AI + SQLite история)"
+        Width="1360" Height="780"
+        MinWidth="1200" MinHeight="600"
         WindowStartupLocation="CenterScreen">
     <Grid Margin="12">
         <Grid.RowDefinitions>
@@ -60,14 +60,54 @@
             </StackPanel>
         </Border>
 
-        <!-- Main: Chat on left, technical journal & progress on right -->
+        <!-- Main: Conversations sidebar + Chat + technical journal -->
         <Grid Grid.Row="2">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" MinWidth="480" />
-                <ColumnDefinition Width="360" />
+                <ColumnDefinition Width="265" MinWidth="220" />
+                <ColumnDefinition Width="*" MinWidth="460" />
+                <ColumnDefinition Width="330" />
             </Grid.ColumnDefinitions>
 
-            <Grid Grid.Column="0" Margin="0,0,10,0">
+            <Border Grid.Column="0" BorderBrush="#B0BEC5" BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,0,10,0" Background="#FAFAFA">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Margin="0,0,0,6">
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                            <Button x:Name="NewConversationButton" Content="Новый диалог" Width="120" Height="28" Margin="0,0,6,0" Click="NewConversationButton_Click" />
+                            <Button x:Name="DeleteConversationButton" Content="Удалить" Width="78" Height="28" Click="DeleteConversationButton_Click" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBox x:Name="RenameTitleTextBox" Width="145" Height="26" Margin="0,0,6,0" ToolTip="Новый заголовок диалога" />
+                            <Button x:Name="RenameConversationButton" Content="Переимен." Width="85" Height="28" Click="RenameConversationButton_Click" />
+                        </StackPanel>
+                        <TextBlock Text="Диалоги в истории (SQLite через Host):" FontSize="11" FontWeight="Bold" Margin="0,6,0,0" />
+                    </StackPanel>
+
+                    <ListBox x:Name="ConversationsListBox"
+                             Grid.Row="1"
+                             Background="#FFFFFF"
+                             SelectionChanged="ConversationsListBox_SelectionChanged"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Margin="2">
+                                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="12" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding Subtitle}" FontSize="10" Foreground="#607D8B" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+
+                    <TextBlock Grid.Row="2" Text="Выбор диалога загружает его историю из Host." FontSize="10" Foreground="#78909C" TextWrapping="Wrap" Margin="0,4,0,0" />
+                </Grid>
+            </Border>
+
+            <Grid Grid.Column="1" Margin="0,0,10,0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -142,7 +182,7 @@
                 </Grid>
             </Grid>
 
-            <Border Grid.Column="1" BorderBrush="#B0BEC5" BorderThickness="1" CornerRadius="4" Padding="8" Background="#FAFAFA">
+            <Border Grid.Column="2" BorderBrush="#B0BEC5" BorderThickness="1" CornerRadius="4" Padding="8" Background="#FAFAFA">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -166,7 +206,7 @@
                              FontSize="11"
                              Background="#FFFFFF" />
                     <TextBlock Grid.Row="3" Margin="0,5,0,0" Foreground="#607D8B" FontSize="10" TextWrapping="Wrap"
-                               Text="История текущего диалога хранится в памяти UI и передаётся Host как ограниченный контекст. SQLite для постоянной истории — отдельный этап AI Chat v0.1." />
+                               Text="История диалогов хранится в SQLite внутри Application Host и восстанавливается после перезапуска UI и Host." />
                 </Grid>
             </Border>
         </Grid>

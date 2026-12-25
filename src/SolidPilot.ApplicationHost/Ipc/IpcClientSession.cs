@@ -7,6 +7,8 @@ using System.Threading.Tasks;
 using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Chat;
 using SolidPilot.ApplicationHost.Configuration;
+using SolidPilot.ApplicationHost.Conversations;
+using SolidPilot.ApplicationHost.Persistence;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Core.Operations;
 
@@ -28,6 +30,9 @@ namespace SolidPilot.ApplicationHost.Ipc
             new ConcurrentDictionary<string, ActiveOperation>(StringComparer.Ordinal);
         private readonly CancellationTokenSource _sessionCts = new CancellationTokenSource();
         private readonly ChatCommandProcessor _chatProcessor;
+        private readonly ConversationIpcHandler _conversationHandler;
+        private readonly ConcurrentDictionary<string, byte> _chatRequestIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte> _explicitCancelRequests = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
         public bool ShutdownRequested { get; private set; }
 
@@ -35,13 +40,15 @@ namespace SolidPilot.ApplicationHost.Ipc
             Stream stream,
             CancellationTokenSource hostShutdownCts,
             KimiProvider llmProvider = null,
-            KimiProviderOptions kimiOptions = null)
+            KimiProviderOptions kimiOptions = null,
+            ConversationPersistenceService persistence = null)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             _hostShutdownCts = hostShutdownCts ?? throw new ArgumentNullException(nameof(hostShutdownCts));
             _chatProcessor = llmProvider != null && kimiOptions != null
-                ? new ChatCommandProcessor(llmProvider, kimiOptions)
+                ? new ChatCommandProcessor(llmProvider, kimiOptions, persistence)
                 : null;
+            _conversationHandler = persistence != null ? new ConversationIpcHandler(persistence) : null;
         }
 
         public async Task RunAsync(CancellationToken hostShutdownToken)
@@ -169,6 +176,21 @@ namespace SolidPilot.ApplicationHost.Ipc
         {
             try
             {
+                if (_conversationHandler != null &&
+                    await _conversationHandler.TryHandleAsync(envelope, SendAsync).ConfigureAwait(false))
+                {
+                    return false;
+                }
+
+                if (_conversationHandler == null && IsConversationCrudType(envelope.MessageType))
+                {
+                    await TrySendFailureAsync(
+                        envelope.RequestId,
+                        "StorageUnavailable",
+                        "Локальное хранилище истории SQLite недоступно в Application Host.").ConfigureAwait(false);
+                    return false;
+                }
+
                 switch (envelope.MessageType)
                 {
                     case IpcMessageTypes.PingRequest:
@@ -260,6 +282,11 @@ namespace SolidPilot.ApplicationHost.Ipc
                         if (_activeOperations.TryGetValue(targetRequestId, out active))
                         {
                             Console.WriteLine("[Host] Cancelling operation " + ShortId(targetRequestId));
+                            if (_chatRequestIds.ContainsKey(targetRequestId))
+                            {
+                                _explicitCancelRequests[targetRequestId] = 0;
+                            }
+
                             try
                             {
                                 active.Cancellation.Cancel();
@@ -309,7 +336,8 @@ namespace SolidPilot.ApplicationHost.Ipc
                             _sessionCts.Token,
                             SendAsync,
                             TryRegisterOperation,
-                            RemoveOperation);
+                            RemoveOperation,
+                            TryConsumeUserCancellation);
                         runningTasks.Add(chatTask);
                         return false;
                     }
@@ -486,7 +514,9 @@ namespace SolidPilot.ApplicationHost.Ipc
 
         internal bool TryRegisterOperation(string requestId, CancellationTokenSource cts)
         {
-            return _activeOperations.TryAdd(requestId, new ActiveOperation(cts));
+            bool added = _activeOperations.TryAdd(requestId, new ActiveOperation(cts));
+            if (added) _chatRequestIds[requestId] = 0;
+            return added;
         }
 
         internal void RemoveOperation(string requestId, CancellationTokenSource cts)
@@ -496,7 +526,24 @@ namespace SolidPilot.ApplicationHost.Ipc
             {
                 ActiveOperation removed;
                 _activeOperations.TryRemove(requestId, out removed);
+                byte ignoredByte;
+                _chatRequestIds.TryRemove(requestId, out ignoredByte);
+                _explicitCancelRequests.TryRemove(requestId, out ignoredByte);
             }
+        }
+
+        private bool TryConsumeUserCancellation(string requestId)
+        {
+            return _explicitCancelRequests.TryRemove(requestId, out _);
+        }
+
+        private static bool IsConversationCrudType(string messageType)
+        {
+            return messageType == IpcMessageTypes.CreateConversation ||
+                   messageType == IpcMessageTypes.ListConversations ||
+                   messageType == IpcMessageTypes.GetConversation ||
+                   messageType == IpcMessageTypes.RenameConversation ||
+                   messageType == IpcMessageTypes.DeleteConversation;
         }
 
         private Task TrySendChatFailureUnconfiguredAsync(IpcEnvelope envelope, bool sendProcessorUnavailable)

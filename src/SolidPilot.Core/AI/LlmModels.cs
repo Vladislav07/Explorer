@@ -63,6 +63,7 @@ namespace SolidPilot.Core.AI
     public enum LlmStreamEventType
     {
         ContentDelta,
+        ReasoningDelta,
         Completed
     }
 
@@ -71,6 +72,8 @@ namespace SolidPilot.Core.AI
         public LlmStreamEventType Type { get; set; }
 
         public string ContentDelta { get; set; }
+
+        public string ReasoningDelta { get; set; }
 
         public string Model { get; set; }
 
