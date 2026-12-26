@@ -240,22 +240,17 @@ namespace SolidPilot.ApplicationHost.Persistence
                 GetByRequestIdCoreAsync(conn, null, requestId, role, ct), cancellationToken);
         }
 
-        public Task<List<MessageRecord>> GetCompletedForContextAsync(string conversationId, int maxMessages, CancellationToken cancellationToken)
+        public Task<List<MessageRecord>> GetCompletedHistoryForContextAsync(string conversationId, CancellationToken cancellationToken)
         {
             string cid = PersistenceSqlHelper.NormalizeId(conversationId, "ConversationId");
-            int safeMax = maxMessages <= 0 ? 24 : maxMessages;
             return _connections.RunReadAsync(async (conn, ct) =>
             {
                 var result = new List<MessageRecord>();
                 using (var cmd = conn.CreateCommand())
                 {
-                    cmd.CommandText = @"SELECT " + Columns + @" FROM (
-                        SELECT * FROM Messages
-                        WHERE ConversationId = $cid AND Status = 'Completed' AND Role IN ('user', 'assistant')
-                        ORDER BY [Sequence] DESC LIMIT $max
-                    ) ORDER BY [Sequence] ASC;";
+                    // Full completed history from SQLite, newest-first. Token-budget manager (not SQL) selects context within token budget.
+                    cmd.CommandText = "SELECT " + Columns + " FROM Messages WHERE ConversationId = $cid AND Status = 'Completed' AND Role IN ('user', 'assistant') ORDER BY [Sequence] DESC;";
                     cmd.Parameters.AddWithValue("$cid", cid);
-                    cmd.Parameters.AddWithValue("$max", safeMax);
                     using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
                     {
                         while (await reader.ReadAsync(ct).ConfigureAwait(false))

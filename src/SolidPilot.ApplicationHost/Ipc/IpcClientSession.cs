@@ -8,6 +8,8 @@ using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Chat;
 using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.ApplicationHost.Conversations;
+using SolidPilot.ApplicationHost.Context;
+using SolidPilot.Core.Context;
 using SolidPilot.ApplicationHost.Persistence;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Core.Operations;
@@ -41,12 +43,14 @@ namespace SolidPilot.ApplicationHost.Ipc
             CancellationTokenSource hostShutdownCts,
             KimiProvider llmProvider = null,
             KimiProviderOptions kimiOptions = null,
-            ConversationPersistenceService persistence = null)
+            ConversationPersistenceService persistence = null,
+            ModelContextLimitResolver modelLimits = null,
+            ITokenEstimator remoteTokenEstimator = null)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             _hostShutdownCts = hostShutdownCts ?? throw new ArgumentNullException(nameof(hostShutdownCts));
             _chatProcessor = llmProvider != null && kimiOptions != null
-                ? new ChatCommandProcessor(llmProvider, kimiOptions, persistence)
+                ? new ChatCommandProcessor(llmProvider, kimiOptions, persistence, modelLimits, remoteTokenEstimator)
                 : null;
             _conversationHandler = persistence != null ? new ConversationIpcHandler(persistence) : null;
         }

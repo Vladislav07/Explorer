@@ -791,6 +791,7 @@ namespace SolidPilot.UI
             string label;
             string color;
             string bg = "#FFFFFF";
+            string statusKind = m.Status;
 
             if (m.Role == "user")
             {
@@ -816,9 +817,20 @@ namespace SolidPilot.UI
                         bg = "#FFF8E1";
                         break;
                     case "Failed":
-                        label = "KIMI.AI — ошибка (" + (m.ErrorCategory ?? "Failed") + ")";
-                        color = "#C62828";
-                        bg = "#FFF8E1";
+                        if (string.Equals(m.ErrorCategory, "StreamInterrupted", StringComparison.Ordinal))
+                        {
+                            // Match HandleChatFailed presentation for StreamInterrupted while keeping DB status Failed.
+                            label = "KIMI.AI — поток прерван (показана полученная часть)" + (string.IsNullOrEmpty(m.Content) ? " — данных не получено" : string.Empty);
+                            color = "#C62828";
+                            bg = "#FFF8E1";
+                            statusKind = "Interrupted";
+                        }
+                        else
+                        {
+                            label = "KIMI.AI — ошибка (" + (m.ErrorCategory ?? "Failed") + ")";
+                            color = "#C62828";
+                            bg = "#FFF8E1";
+                        }
                         break;
                     default:
                         label = "KIMI.AI — генерация...";
@@ -836,7 +848,7 @@ namespace SolidPilot.UI
                 BubbleBackground = bg,
                 ContentText = m.Content ?? string.Empty,
                 ReasoningContent = m.ReasoningContent,
-                StatusKind = m.Status
+                StatusKind = statusKind
             };
         }
 

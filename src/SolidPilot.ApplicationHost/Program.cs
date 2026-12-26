@@ -5,6 +5,7 @@ using System.Text;
 using System.Threading;
 using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Configuration;
+using SolidPilot.ApplicationHost.Context;
 using SolidPilot.ApplicationHost.Diagnostics;
 using SolidPilot.ApplicationHost.Ipc;
 using SolidPilot.ApplicationHost.Persistence;
@@ -78,7 +79,9 @@ namespace SolidPilot.ApplicationHost
                     shutdownCts.Cancel();
                 };
 
-                var server = new IpcServer(pipeName, shutdownCts, kimiProvider, options, persistenceService);
+                var modelLimits = new ModelContextLimitResolver(options);
+                var tokenEstimator = new KimiTokenEstimator(httpClient, options);
+                var server = new IpcServer(pipeName, shutdownCts, kimiProvider, options, persistenceService, modelLimits, tokenEstimator);
                 Console.WriteLine("[Host] Starting SolidPilot Application Host (.NET " +
                     Environment.Version + "), pipe=" + pipeName + ", BaseUrl=" + options.BaseUrl);
 

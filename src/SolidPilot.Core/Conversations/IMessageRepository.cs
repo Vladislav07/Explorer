@@ -68,6 +68,6 @@ namespace SolidPilot.Core.Conversations
 
         Task<MessageRecord> GetByRequestIdAsync(string requestId, string role, CancellationToken cancellationToken);
 
-        Task<List<MessageRecord>> GetCompletedForContextAsync(string conversationId, int maxMessages, CancellationToken cancellationToken);
+        Task<List<MessageRecord>> GetCompletedHistoryForContextAsync(string conversationId, CancellationToken cancellationToken);
     }
 }

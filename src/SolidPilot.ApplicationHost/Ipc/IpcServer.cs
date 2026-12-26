@@ -6,6 +6,8 @@ using System.Threading.Tasks;
 using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.ApplicationHost.Persistence;
+using SolidPilot.ApplicationHost.Context;
+using SolidPilot.Core.Context;
 
 namespace SolidPilot.ApplicationHost.Ipc
 {
@@ -20,13 +22,17 @@ namespace SolidPilot.ApplicationHost.Ipc
         private readonly KimiProvider _llmProvider;
         private readonly KimiProviderOptions _kimiOptions;
         private readonly ConversationPersistenceService _persistence;
+        private readonly ModelContextLimitResolver _modelLimits;
+        private readonly ITokenEstimator _remoteTokenEstimator;
 
         public IpcServer(
             string pipeName,
             CancellationTokenSource hostShutdownCts,
             KimiProvider llmProvider = null,
             KimiProviderOptions kimiOptions = null,
-            ConversationPersistenceService persistence = null)
+            ConversationPersistenceService persistence = null,
+            ModelContextLimitResolver modelLimits = null,
+            ITokenEstimator remoteTokenEstimator = null)
         {
             if (string.IsNullOrWhiteSpace(pipeName))
             {
@@ -38,6 +44,8 @@ namespace SolidPilot.ApplicationHost.Ipc
             _llmProvider = llmProvider;
             _kimiOptions = kimiOptions;
             _persistence = persistence;
+            _modelLimits = modelLimits;
+            _remoteTokenEstimator = remoteTokenEstimator;
         }
 
         public async Task RunAsync(CancellationToken shutdownToken)
@@ -101,7 +109,7 @@ namespace SolidPilot.ApplicationHost.Ipc
 
                     Console.WriteLine("[Host] Client connected.");
 
-                    var session = new IpcClientSession(serverStream, _hostShutdownCts, _llmProvider, _kimiOptions, _persistence);
+                    var session = new IpcClientSession(serverStream, _hostShutdownCts, _llmProvider, _kimiOptions, _persistence, _modelLimits, _remoteTokenEstimator);
                     try
                     {
                         await session.RunAsync(shutdownToken).ConfigureAwait(false);

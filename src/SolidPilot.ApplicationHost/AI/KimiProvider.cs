@@ -28,6 +28,7 @@ namespace SolidPilot.ApplicationHost.AI
     {
         private static readonly Encoding Utf8 = new UTF8Encoding(false);
         private static readonly string[] Roles = { LlmRoles.System, LlmRoles.User, LlmRoles.Assistant };
+        private static readonly TimeSpan ValidateConnectionTimeoutCap = TimeSpan.FromSeconds(30);
 
         private readonly HttpClient _httpClient;
         private readonly KimiProviderOptions _options;
@@ -54,44 +55,81 @@ namespace SolidPilot.ApplicationHost.AI
         public async Task<LlmConnectionStatus> ValidateConnectionAsync(CancellationToken cancellationToken)
         {
             string apiKey = GetApiKeyOrThrow();
-            using (var req = new HttpRequestMessage(HttpMethod.Get, BuildUri("models")))
+            TimeSpan validateTimeout = _options.RequestTimeout < ValidateConnectionTimeoutCap
+                ? _options.RequestTimeout
+                : ValidateConnectionTimeoutCap;
+
+            // Single monotonic budget shared by HTTP headers and response body read (never two independent timeouts).
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            TimeSpan GetRemainingBudget()
             {
-                ApplyHeaders(req, apiKey, "application/json");
-                using (HttpResponseMessage resp = await SendCheckedAsync(req, false, _options.RequestTimeout, cancellationToken).ConfigureAwait(false))
+                TimeSpan remaining = validateTimeout - stopwatch.Elapsed;
+                if (remaining <= TimeSpan.Zero)
                 {
-                    string body = await ReadContentLimitedAsync(resp, 8 * 1024 * 1024, cancellationToken).ConfigureAwait(false);
-                    KimiModelsResponseDto parsed;
-                    try
-                    {
-                        parsed = Deserialize<KimiModelsResponseDto>(body);
-                    }
-                    catch (Exception ex) when (!(ex is LlmProviderException) && !(ex is OutOfMemoryException))
-                    {
-                        DiagnosticLogger.Write("models_parse_failed", "InvalidResponse", 200, ex.GetType().Name);
-                        throw new LlmProviderException(LlmErrorCategory.InvalidResponse, "Ответ GET /models не является корректным JSON списка моделей.");
-                    }
-
-                    if (parsed?.Data == null)
-                    {
-                        throw new LlmProviderException(LlmErrorCategory.InvalidResponse, "Ответ GET /models не содержит массив data.");
-                    }
-
-                    var models = new List<LlmModelInfo>();
-                    foreach (KimiModelDto m in parsed.Data)
-                    {
-                        if (!string.IsNullOrWhiteSpace(m.Id))
-                        {
-                            models.Add(new LlmModelInfo { Id = m.Id, ContextLength = m.ContextLength });
-                        }
-                    }
-
-                    return new LlmConnectionStatus
-                    {
-                        IsConnected = true,
-                        Message = "Подключение к KIMI.AI подтверждено (GET /models). Доступно моделей: " + models.Count,
-                        Models = models
-                    };
+                    throw new LlmProviderException(LlmErrorCategory.Timeout, "Превышено время ожидания проверки подключения к KIMI.AI (GET /models).");
                 }
+                return remaining;
+            }
+
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using (var req = new HttpRequestMessage(HttpMethod.Get, BuildUri("models")))
+                {
+                    ApplyHeaders(req, apiKey, "application/json");
+                    TimeSpan headersBudget = GetRemainingBudget();
+                    using (HttpResponseMessage resp = await SendCheckedAsync(req, false, headersBudget, cancellationToken).ConfigureAwait(false))
+                    {
+                        TimeSpan bodyBudget = GetRemainingBudget();
+                        string body = await ReadBodyWithTimeoutAsync(resp, 8 * 1024 * 1024, bodyBudget, cancellationToken).ConfigureAwait(false);
+                        KimiModelsResponseDto parsed;
+                        try
+                        {
+                            parsed = Deserialize<KimiModelsResponseDto>(body);
+                        }
+                        catch (Exception ex) when (!(ex is LlmProviderException) && !(ex is OutOfMemoryException))
+                        {
+                            DiagnosticLogger.Write("models_parse_failed", "InvalidResponse", 200, ex.GetType().Name);
+                            throw new LlmProviderException(LlmErrorCategory.InvalidResponse, "Ответ GET /models не является корректным JSON списка моделей.");
+                        }
+
+                        if (parsed?.Data == null)
+                        {
+                            throw new LlmProviderException(LlmErrorCategory.InvalidResponse, "Ответ GET /models не содержит массив data.");
+                        }
+
+                        var models = new List<LlmModelInfo>();
+                        foreach (KimiModelDto m in parsed.Data)
+                        {
+                            if (!string.IsNullOrWhiteSpace(m.Id))
+                            {
+                                models.Add(new LlmModelInfo { Id = m.Id, ContextLength = m.ContextLength });
+                            }
+                        }
+
+                        return new LlmConnectionStatus
+                        {
+                            IsConnected = true,
+                            Message = "Подключение к KIMI.AI подтверждено (GET /models). Доступно моделей: " + models.Count,
+                            Models = models
+                        };
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                DiagnosticLogger.Write("models_read_timeout", "Timeout", null, null);
+                throw new LlmProviderException(LlmErrorCategory.Timeout, "Превышено время ожидания тела или заголовков при проверке подключения к KIMI.AI (GET /models).");
+            }
+            catch (HttpRequestException)
+            {
+                DiagnosticLogger.Write("models_network_error", "Network", null, "HttpRequestException");
+                throw new LlmProviderException(LlmErrorCategory.Network, "Ошибка сети при проверке подключения к KIMI.AI (GET /models).");
             }
         }
 

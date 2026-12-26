@@ -9,6 +9,8 @@ using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.ApplicationHost.Diagnostics;
 using SolidPilot.ApplicationHost.Security;
 using SolidPilot.ApplicationHost.Persistence;
+using SolidPilot.ApplicationHost.Context;
+using SolidPilot.Core.Context;
 using Microsoft.Data.Sqlite;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Core.AI;
@@ -25,15 +27,27 @@ namespace SolidPilot.ApplicationHost.Chat
         private const int CheckpointIntervalMs = 500;
         private const int CheckpointNewCharsThreshold = 4096; // ~4 KB of newly accumulated text
 
+        private static readonly LocalConservativeTokenEstimator LocalEstimator = new LocalConservativeTokenEstimator();
+        private readonly ContextBudgetManager _budgetManager = new ContextBudgetManager();
+
         private readonly KimiProvider _kimiProvider;
         private readonly KimiProviderOptions _options;
         private readonly ConversationPersistenceService _persistence;
+        private readonly ModelContextLimitResolver _modelLimits;
+        private readonly ITokenEstimator _remoteTokenEstimator;
 
-        public ChatCommandProcessor(KimiProvider kimiProvider, KimiProviderOptions options, ConversationPersistenceService persistence = null)
+        public ChatCommandProcessor(
+            KimiProvider kimiProvider,
+            KimiProviderOptions options,
+            ConversationPersistenceService persistence = null,
+            ModelContextLimitResolver modelLimits = null,
+            ITokenEstimator remoteTokenEstimator = null)
         {
             _kimiProvider = kimiProvider ?? throw new ArgumentNullException(nameof(kimiProvider));
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _persistence = persistence;
+            _modelLimits = modelLimits ?? new ModelContextLimitResolver(options);
+            _remoteTokenEstimator = remoteTokenEstimator;
         }
 
         // NEVER log 'envelope.Payload' of SetApiKeyRequest: it contains the secret.
@@ -164,6 +178,7 @@ namespace SolidPilot.ApplicationHost.Chat
                 requestedModel = string.IsNullOrWhiteSpace(request.Model) ? _options.DefaultModelId : SanitizeModelId(request.Model);
 
                 LlmConnectionStatus connection = await _kimiProvider.ValidateConnectionAsync(sessionToken).ConfigureAwait(false);
+                _modelLimits.UpdateFromApiModels(connection.Models);
                 var ids = new List<string>();
                 foreach (LlmModelInfo m in connection.Models)
                 {
@@ -296,9 +311,98 @@ namespace SolidPilot.ApplicationHost.Chat
 
             LlmCompletionRequest llmRequest = null;
             string assistantMessageId = null;
+            bool phaseCompleted = false;
+
+            var fullContent = new StringBuilder();
+            var reasoningBuilder = new StringBuilder();
+            int sequence = 0;
+            string modelUsed = model;
+
+            // Single cancellation finalization path shared by budget-phase cancellation and generation-phase cancellation.
+            // Resource cleanup (operation registration and CTS disposal) stays in the finally of the active phase block.
+            async Task FinalizeCancellationAsync()
+            {
+                bool explicitUserCancel = tryConsumeUserCancellation != null
+                    ? tryConsumeUserCancellation(requestId)
+                    : true;
+
+                DiagnosticLogger.Write("chat_cancelled", explicitUserCancel ? "Cancelled" : "Interrupted", null, "chunks=" + sequence);
+
+                if (persisted)
+                {
+                    if (explicitUserCancel)
+                    {
+                        bool saved = await SafePersistDbAsync(
+                            "cancel",
+                            token => _persistence.CancelAssistantAsync(
+                                assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed, token),
+                            3000).ConfigureAwait(false);
+                        if (!saved)
+                        {
+                            await SendPersistenceWarningAsync(sendAsync, envelope,
+                                "Отмена выполнена, но сохранить частичный ответ в SQLite не удалось.", "CancelSaveError").ConfigureAwait(false);
+                        }
+
+                        await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                            IpcMessageTypes.ChatCompletionCompleted,
+                            requestId,
+                            new ChatCompletionCompletedPayload
+                            {
+                                Outcome = ChatOutcomes.Cancelled,
+                                FullContent = fullContent.ToString(),
+                                FinishReason = "cancelled",
+                                Model = modelUsed,
+                                ReasoningContent = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null
+                            },
+                            envelope.ConversationId)).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // Session disconnected or Host shutdown — finalize DB as Interrupted so next open sees partial text.
+                        await SafePersistDbAsync(
+                            "interrupt_on_session_end",
+                            token => _persistence.InterruptAssistantAsync(
+                                assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed,
+                                "Генерация остановлена (разрыв соединения или завершение Application Host)", token),
+                            2500).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                        IpcMessageTypes.ChatCompletionCompleted,
+                        requestId,
+                        new ChatCompletionCompletedPayload
+                        {
+                            Outcome = ChatOutcomes.Cancelled,
+                            FullContent = fullContent.ToString(),
+                            FinishReason = "cancelled",
+                            Model = modelUsed
+                        },
+                        envelope.ConversationId)).ConfigureAwait(false);
+                }
+            }
 
             try
             {
+                int maxCompletion = payload.MaxCompletionTokens.HasValue && payload.MaxCompletionTokens.Value > 0
+                    ? payload.MaxCompletionTokens.Value
+                    : _options.MaxCompletionTokens;
+
+                var budgetReq = new ContextBudgetRequest
+                {
+                    Model = model,
+                    MaxCompletionTokens = maxCompletion,
+                    SafetyReserveTokens = _options.TokenSafetyReserveTokens,
+                    PreservePairs = true
+                };
+
+                ModelContextLimitInfo limInfo = _modelLimits.Resolve(model);
+                budgetReq.IsModelKnown = limInfo.IsModelKnown;
+                budgetReq.ModelContextLimitTokens = limInfo.ContextLimitTokens;
+                budgetReq.LimitSource = limInfo.Source;
+                budgetReq.LimitStatus = limInfo.Status;
+
                 if (persisted)
                 {
                     if (string.IsNullOrWhiteSpace(envelope.ConversationId))
@@ -357,32 +461,139 @@ namespace SolidPilot.ApplicationHost.Chat
                     }
 
                     assistantMessageId = turn.AssistantMessageId;
+                    budgetReq.NewUserMessage = payload.UserMessage != null ? payload.UserMessage.Trim() : string.Empty;
+                    budgetReq.SystemPrompt = payload.SystemPrompt;
 
-                    // Context is loaded from SQLite on Host with the single Host MaxContextMessages policy.
-                    List<LlmMessage> history = await _persistence.GetModelContextAsync(
-                        envelope.ConversationId, _options.MaxContextMessages, CancellationToken.None).ConfigureAwait(false);
+                    // Full Completed history from SQLite (excluding just-inserted current user turn), no message-count truncation.
+                    List<MessageRecord> completedRows = await _persistence.GetCompletedHistoryForContextAsync(
+                        envelope.ConversationId, CancellationToken.None).ConfigureAwait(false);
 
-                    var messages = new List<LlmMessage>(history.Count + 1);
-                    if (!string.IsNullOrWhiteSpace(payload.SystemPrompt))
+                    var candidates = new List<ContextHistoryItem>();
+                    foreach (var r in completedRows)
                     {
-                        messages.Add(new LlmMessage { Role = LlmRoles.System, Content = payload.SystemPrompt });
+                        if (r == null || r.Id == turn.UserMessageId) continue;
+                        candidates.Add(new ContextHistoryItem
+                        {
+                            Role = r.Role,
+                            Content = r.Content,
+                            ReasoningContent = r.ReasoningContent,
+                            Status = r.Status,
+                            Sequence = r.Sequence
+                        });
                     }
-                    messages.AddRange(history);
 
-                    llmRequest = new LlmCompletionRequest
-                    {
-                        Model = model,
-                        Messages = messages,
-                        MaxCompletionTokens = payload.MaxCompletionTokens.HasValue && payload.MaxCompletionTokens.Value > 0
-                            ? payload.MaxCompletionTokens
-                            : _options.MaxCompletionTokens,
-                        ReasoningEffort = string.IsNullOrWhiteSpace(payload.ReasoningEffort) ? _options.ReasoningEffort : payload.ReasoningEffort
-                    };
+                    budgetReq.History = candidates;
                 }
                 else
                 {
-                    llmRequest = BuildContextRequest(payload, model);
+                    // Legacy non-persisted mode also uses token budget (MaxContextMessages fixed cap removed here as well).
+                    var nonSystem = new List<MessageRecord>();
+                    string legacySys = payload.SystemPrompt;
+                    if (payload.Messages != null)
+                    {
+                        long seqCounter = 1;
+                        foreach (var m in payload.Messages)
+                        {
+                            if (m == null || string.IsNullOrWhiteSpace(m.Content)) continue;
+                            if (!LlmRoles.IsValid(m.Role))
+                            {
+                                throw new LlmProviderException(LlmErrorCategory.InvalidRequest, "Недопустимая роль сообщения: допустимы system, user, assistant.");
+                            }
+
+                            if (m.Role == LlmRoles.System)
+                            {
+                                if (string.IsNullOrWhiteSpace(legacySys)) legacySys = m.Content;
+                                continue;
+                            }
+
+                            nonSystem.Add(new MessageRecord { Role = m.Role, Content = m.Content, ReasoningContent = m.ReasoningContent, Status = ConversationMessageStatuses.Completed, Sequence = seqCounter++ });
+                        }
+                    }
+
+                    int lastUserIdx = -1;
+                    for (int i = nonSystem.Count - 1; i >= 0; i--)
+                    {
+                        if (nonSystem[i].Role == LlmRoles.User) { lastUserIdx = i; break; }
+                    }
+
+                    if (lastUserIdx < 0)
+                    {
+                        throw new LlmProviderException(LlmErrorCategory.InvalidRequest, "Нет пользовательского сообщения для отправки модели.");
+                    }
+
+                    budgetReq.SystemPrompt = legacySys;
+                    budgetReq.NewUserMessage = nonSystem[lastUserIdx].Content;
+                    var legacyCandidates = new List<ContextHistoryItem>();
+                    // Include history strictly before the current user turn (i < lastUserIdx): items trailing after it are
+                    // never relocated ahead of NewUserMessage, and NewUserMessage itself is never duplicated in history.
+                    for (int i = 0; i < lastUserIdx; i++)
+                    {
+                        legacyCandidates.Add(new ContextHistoryItem
+                        {
+                            Role = nonSystem[i].Role,
+                            Content = nonSystem[i].Content,
+                            ReasoningContent = nonSystem[i].ReasoningContent,
+                            Status = ConversationMessageStatuses.Completed,
+                            Sequence = nonSystem[i].Sequence
+                        });
+                    }
+
+                    budgetReq.History = legacyCandidates;
                 }
+
+                ContextBudgetResult budget = await BuildTokenBudgetAsync(budgetReq, operationCts.Token).ConfigureAwait(false);
+                operationCts.Token.ThrowIfCancellationRequested();
+
+                // Diagnostics: full numeric summary in stdout (shown in UI tech log) + non-secret journal entry (never prompt text).
+                Console.WriteLine("[ContextBudget] " + (budget.Success ? "OK " : "REJECT ") + budget.Diagnostics.ToSummaryString());
+                DiagnosticLogger.Write(
+                    budget.Success ? "context_budget_ok" : "context_budget_rejected",
+                    budget.Success ? "Ok" : budget.ErrorCode,
+                    null,
+                    budget.Diagnostics.ToSummaryString());
+
+                if (!budget.Success)
+                {
+                    if (persisted && assistantMessageId != null)
+                    {
+                        // Persisted turn rows were created before budget check; finalize AI row as Failed so no Pending rows remain.
+                        string msgId = assistantMessageId;
+                        string errMsg = budget.ErrorMessage;
+                        string errCat = budget.ErrorCode;
+                        await SafePersistDbAsync(
+                            "context_budget_rejected_db",
+                            token => _persistence.FailAssistantAsync(msgId, string.Empty, null, model, errCat, errMsg, token),
+                            3000).ConfigureAwait(false);
+                    }
+
+                    await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                        IpcMessageTypes.ChatCompletionFailed,
+                        requestId,
+                        new ChatCompletionFailedPayload
+                        {
+                            Category = budget.ErrorCode,
+                            Message = budget.ErrorMessage,
+                            HttpStatusCode = null,
+                            PartialContent = null
+                        },
+                        envelope.ConversationId)).ConfigureAwait(false);
+                    return;
+                }
+
+                llmRequest = new LlmCompletionRequest
+                {
+                    Model = model,
+                    Messages = budget.SelectedMessages,
+                    MaxCompletionTokens = maxCompletion,
+                    ReasoningEffort = string.IsNullOrWhiteSpace(payload.ReasoningEffort) ? _options.ReasoningEffort : payload.ReasoningEffort
+                };
+
+                phaseCompleted = true;
+            }
+            catch (OperationCanceledException) when (operationCts.IsCancellationRequested)
+            {
+                await FinalizeCancellationAsync().ConfigureAwait(false);
+                return;
             }
             catch (Exception ex) when (ex is LlmProviderException || ex is ArgumentException)
             {
@@ -391,15 +602,35 @@ namespace SolidPilot.ApplicationHost.Chat
                     requestId,
                     new ChatCompletionFailedPayload { Category = LlmErrorCategory.InvalidRequest.ToString(), Message = ex.Message },
                     envelope.ConversationId)).ConfigureAwait(false);
-                unregisterOperation(requestId, operationCts);
-                operationCts.Dispose();
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException))
+            {
+                DiagnosticLogger.Write("context_build_unexpected", ex.GetType().Name, null, null);
+                await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
+                    IpcMessageTypes.ChatCompletionFailed,
+                    requestId,
+                    new ChatCompletionFailedPayload
+                    {
+                        Category = ContextBudgetErrorCodes.ContextBuildError,
+                        Message = "Ошибка формирования контекста запроса (" + ex.GetType().Name + "). Запрос к модели не отправлен."
+                    },
+                    envelope.ConversationId)).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (!phaseCompleted)
+                {
+                    tryConsumeUserCancellation?.Invoke(requestId);
+                    unregisterOperation(requestId, operationCts);
+                    operationCts.Dispose();
+                }
+            }
+
+            if (!phaseCompleted || llmRequest == null)
+            {
                 return;
             }
 
-            var fullContent = new StringBuilder();
-            var reasoningBuilder = new StringBuilder();
-            int sequence = 0;
-            string modelUsed = model;
             long lastCheckpointTicks = Environment.TickCount64;
             int lastCheckpointChars = 0;
             bool checkpointWarned = false;
@@ -577,65 +808,7 @@ namespace SolidPilot.ApplicationHost.Chat
             }
             catch (OperationCanceledException) when (operationCts.IsCancellationRequested)
             {
-                bool explicitUserCancel = tryConsumeUserCancellation != null
-                    ? tryConsumeUserCancellation(requestId)
-                    : true;
-
-                DiagnosticLogger.Write("chat_cancelled", explicitUserCancel ? "Cancelled" : "Interrupted", null, "chunks=" + sequence);
-
-                if (persisted)
-                {
-                    if (explicitUserCancel)
-                    {
-                        bool saved = await SafePersistDbAsync(
-                            "cancel",
-                            token => _persistence.CancelAssistantAsync(
-                                assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed, token),
-                            3000).ConfigureAwait(false);
-                        if (!saved)
-                        {
-                            await SendPersistenceWarningAsync(sendAsync, envelope,
-                                "Отмена выполнена, но сохранить частичный ответ в SQLite не удалось.", "CancelSaveError").ConfigureAwait(false);
-                        }
-
-                        await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
-                            IpcMessageTypes.ChatCompletionCompleted,
-                            requestId,
-                            new ChatCompletionCompletedPayload
-                            {
-                                Outcome = ChatOutcomes.Cancelled,
-                                FullContent = fullContent.ToString(),
-                                FinishReason = "cancelled",
-                                Model = modelUsed,
-                                ReasoningContent = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null
-                            },
-                            envelope.ConversationId)).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        // Session disconnected or Host shutdown — finalize DB as Interrupted so next open sees partial text.
-                        await SafePersistDbAsync(
-                            "interrupt_on_session_end",
-                            token => _persistence.InterruptAssistantAsync(
-                                assistantMessageId, fullContent.ToString(), reasoningBuilder.ToString(), modelUsed,
-                                "Генерация остановлена (разрыв соединения или завершение Application Host)", token),
-                            2500).ConfigureAwait(false);
-                    }
-                }
-                else
-                {
-                    await SafeSendAsync(sendAsync, IpcMessageCodec.Create(
-                        IpcMessageTypes.ChatCompletionCompleted,
-                        requestId,
-                        new ChatCompletionCompletedPayload
-                        {
-                            Outcome = ChatOutcomes.Cancelled,
-                            FullContent = fullContent.ToString(),
-                            FinishReason = "cancelled",
-                            Model = modelUsed
-                        },
-                        envelope.ConversationId)).ConfigureAwait(false);
-                }
+                await FinalizeCancellationAsync().ConfigureAwait(false);
             }
             catch (LlmProviderException lex)
             {
@@ -769,77 +942,65 @@ namespace SolidPilot.ApplicationHost.Chat
             }
         }
 
-        private LlmCompletionRequest BuildContextRequest(ChatCompletionRequestPayload payload, string model)
+        private async Task<ContextBudgetResult> BuildTokenBudgetAsync(ContextBudgetRequest request, CancellationToken ct)
         {
-            if (payload.Messages == null || payload.Messages.Count == 0)
+            ITokenEstimator estimator = LocalEstimator;
+            bool remoteAuto = false;
+            string mode = _options.TokenEstimationMode ?? "Auto";
+
+            if (string.Equals(mode, "Remote", StringComparison.OrdinalIgnoreCase))
             {
-                throw new LlmProviderException(LlmErrorCategory.InvalidRequest, "Диалог не содержит сообщений для отправки.");
-            }
-
-            // Bounded context-window policy: keep one system instruction and last MaxContextMessages user/assistant turns.
-            var nonSystemTurns = new List<LlmMessage>();
-            string systemFromHistory = null;
-
-            foreach (ChatMessageDto m in payload.Messages)
-            {
-                if (m == null || string.IsNullOrWhiteSpace(m.Content))
+                estimator = _remoteTokenEstimator ?? (ITokenEstimator)LocalEstimator;
+                // Strict Remote mode: if no remote estimator was configured at startup, surface estimation failure rather than silently use local.
+                if (_remoteTokenEstimator == null)
                 {
-                    continue;
-                }
-
-                string role = (m.Role ?? string.Empty).Trim().ToLowerInvariant();
-                if (role == LlmRoles.User || role == LlmRoles.Assistant)
-                {
-                    nonSystemTurns.Add(new LlmMessage
+                    return new ContextBudgetResult
                     {
-                        Role = role,
-                        Content = m.Content,
-                        ReasoningContent = role == LlmRoles.Assistant ? m.ReasoningContent : null
-                    });
+                        Success = false,
+                        ErrorCode = ContextBudgetErrorCodes.TokenEstimationFailed,
+                        ErrorMessage = "Строгий режим Remote подсчёта токенов выбран, но официальный оценщик не настроен. Запрос не отправлен."
+                    };
                 }
-                else if (role == LlmRoles.System)
+            }
+            else if (!string.Equals(mode, "Local", StringComparison.OrdinalIgnoreCase))
+            {
+                // Auto: official token-count API when model supported by endpoint AND API key present; else local conservative estimate.
+                if (_remoteTokenEstimator != null &&
+                    KimiTokenEstimator.IsSupportedByOfficialEndpoint(request.Model) &&
+                    HasApiKeySafe())
                 {
-                    if (systemFromHistory == null) systemFromHistory = m.Content;
-                }
-                else
-                {
-                    throw new LlmProviderException(LlmErrorCategory.InvalidRequest, "Недопустимая роль сообщения: допустимы system, user, assistant.");
+                    estimator = _remoteTokenEstimator;
+                    remoteAuto = true;
                 }
             }
 
-            var result = new List<LlmMessage>();
-            if (!string.IsNullOrWhiteSpace(payload.SystemPrompt))
-            {
-                result.Add(new LlmMessage { Role = LlmRoles.System, Content = payload.SystemPrompt });
-            }
-            else if (!string.IsNullOrWhiteSpace(systemFromHistory))
-            {
-                result.Add(new LlmMessage { Role = LlmRoles.System, Content = systemFromHistory });
-            }
+            ContextBudgetResult result = await _budgetManager.BuildContextAsync(request, estimator, ct).ConfigureAwait(false);
 
-            int maxTurns = Math.Max(1, _options.MaxContextMessages);
-            int skipCount = Math.Max(0, nonSystemTurns.Count - maxTurns);
-            for (int i = skipCount; i < nonSystemTurns.Count; i++)
+            // Auto mode: if remote official token-count endpoint failed, recompute ENTIRE budget deterministically with local estimator
+            // (never mix remote and local units inside one calculation; MethodName in diagnostics reflects actual local method).
+            if (!result.Success &&
+                result.ErrorCode == ContextBudgetErrorCodes.TokenEstimationFailed &&
+                remoteAuto &&
+                !ct.IsCancellationRequested)
             {
-                result.Add(nonSystemTurns[i]);
+                DiagnosticLogger.Write("token_estimator_auto_fallback", "Local", null, null);
+                Console.WriteLine("[ContextBudget] Remote token estimator failed; recomputing budget with LocalConservativeEstimateV1.");
+                result = await _budgetManager.BuildContextAsync(request, LocalEstimator, ct).ConfigureAwait(false);
             }
 
-            if (result.Count == 0 || (result.Count == 1 && result[0].Role == LlmRoles.System))
+            return result;
+        }
+
+        private bool HasApiKeySafe()
+        {
+            try
             {
-                throw new LlmProviderException(LlmErrorCategory.InvalidRequest, "Нет пользовательских сообщений для отправки модели.");
+                return WindowsCredentialStore.HasApiKey();
             }
-
-            int maxOut = payload.MaxCompletionTokens.HasValue && payload.MaxCompletionTokens.Value > 0
-                ? payload.MaxCompletionTokens.Value
-                : _options.MaxCompletionTokens;
-
-            return new LlmCompletionRequest
+            catch
             {
-                Model = model,
-                Messages = result,
-                MaxCompletionTokens = maxOut,
-                ReasoningEffort = string.IsNullOrWhiteSpace(payload.ReasoningEffort) ? _options.ReasoningEffort : payload.ReasoningEffort
-            };
+                return false;
+            }
         }
 
         private static async Task SafeSendAsync(Func<IpcEnvelope, Task> sendAsync, IpcEnvelope envelope)

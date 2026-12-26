@@ -10,11 +10,10 @@ namespace SolidPilot.ApplicationHost.Persistence
     /// <summary>
     /// Application service orchestrating conversation and message repositories in transactions.
     /// Contains NO SQL: all SQL lives in SqliteConversationRepository and SqliteMessageRepository.
-    /// Centralizes Host-side context window policy (MaxContextMessages = 24 user/assistant turns by default).
+    /// Coordinates conversation persistence in SQLite; context token budget policy lives in Core ContextBudgetManager on Host.
     /// </summary>
     public sealed class ConversationPersistenceService
     {
-        public const int DefaultContextLimit = 24;
         public const int DefaultPageLimit = 50;
         public const int MaxPageLimit = 200;
         public const int MaxListLimit = 500;
@@ -262,27 +261,12 @@ namespace SolidPilot.ApplicationHost.Persistence
         }
 
         /// <summary>
-        /// Loads bounded model context from SQLite (Completed user/assistant turns only, chronological order).
+        /// Returns full Completed user/assistant history from SQLite (newest-first) as candidates for token-budget selection.
+        /// Does NOT truncate by message count: token-budget manager selects context within model token budget.
         /// </summary>
-        public async Task<List<LlmMessage>> GetModelContextAsync(
-            string conversationId,
-            int maxMessages,
-            CancellationToken cancellationToken)
+        public Task<List<MessageRecord>> GetCompletedHistoryForContextAsync(string conversationId, CancellationToken cancellationToken)
         {
-            int maxTurns = maxMessages > 0 ? maxMessages : DefaultContextLimit;
-            var records = await _messages.GetCompletedForContextAsync(conversationId, maxTurns, cancellationToken).ConfigureAwait(false);
-            var result = new List<LlmMessage>(records.Count);
-            foreach (var r in records)
-            {
-                result.Add(new LlmMessage
-                {
-                    Role = r.Role,
-                    Content = r.Content,
-                    ReasoningContent = r.Role == LlmRoles.Assistant ? r.ReasoningContent : null
-                });
-            }
-
-            return result;
+            return _messages.GetCompletedHistoryForContextAsync(conversationId, cancellationToken);
         }
 
         public static string BuildAutoTitle(string text)
