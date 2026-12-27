@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "swapi": {
+      "type": "stdio",
+      "command": "dotnet",
+      "args": [
+        "C:\\Users\\v.belov\\SWAPI\\swapi-mcp\\bin\\Debug\\net10.0\\Swapi.Mcp.dll"
+      ],
+      "env": {}
+    }
+  }
+}
