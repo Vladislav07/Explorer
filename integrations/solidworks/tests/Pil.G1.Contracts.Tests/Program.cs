@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Serialization;
@@ -10,7 +12,9 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
+using SolidPilot.ApplicationHost.Integration;
 using SolidPilot.ApplicationHost.Persistence;
+using SolidPilot.ApplicationHost.Security;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Contracts.Pil;
 using SolidPilot.Core.Integration;
@@ -34,6 +38,13 @@ namespace Pil.G1.Contracts.Tests
         private static int Main(string[] args)
         {
             Console.OutputEncoding = new UTF8Encoding(false);
+
+            // Child Bridge stub mode (started by BridgeProcessController with standard --host-pipe / --addin-pipe args).
+            // Never runs tests, never opens DB/CM/network — only loops on the given Named Pipe until EOF/stdin close.
+            if (args != null && args.Contains("--host-pipe"))
+            {
+                return RunBridgeStubAsync(args).GetAwaiter().GetResult();
+            }
 
             // G-3 DB safety guard: set SOLIDPILOT_DB_PATH to a brand-new temp file BEFORE any DB code runs,
             // never to the user's real DB. Every G-3 test uses its own verified %TEMP% GUID folder as well.
@@ -63,6 +74,11 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("14. G-2.1 Core policy hardening (closed allowlist, AdapterId, diagnostic domain)", TestG21HardeningGroup);
             RunGroup("15. G-3 SQLite schema v1->v2 migration on isolated temp DBs", TestG3SchemaMigrationGroup);
             RunGroup("16. G-3 SqliteAdapterRegistryRepository persistence and CHECK constraints", TestG3AdapterRepositoryGroup);
+            RunGroup("17. G-4 Crypto OQ-V1-03 primitives, nonces, HMAC/HKDF and strict sequence model", TestG4CryptoAndSequenceGroup);
+            RunGroup("18. G-4 Host Bridge session handshake, state machine, direction, EOF and link loss on test pipes", TestG4SessionScenariosGroup);
+            RunGroup("19. G-4 Pairing test-only boundaries, consent modes and secret store isolation", TestG4PairingAndSecretBoundaryGroup);
+            RunGroup("20. G-4 Real SQLite repository Fail-Closed for Ready (isolated temp DBs)", TestG4SqliteTrustFailClosedGroup);
+            RunGroup("21. G-4 Real child ApplicationHost process, UI pipe isolation and L-Bridge-A lifecycle", TestG4ChildHostProcessGroup);
 
             // Restore environment and verify the user's real DB (if any) was never modified.
             Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);
@@ -2640,6 +2656,1606 @@ namespace Pil.G1.Contracts.Tests
                     }
                     var checkRec = repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult();
                     Check(checkRec.AdapterId == id && checkRec.AdapterKind == "solidworks" && checkRec.Status == PilAdapterStatuses.Active, "Final record fields clean and intact");
+                }
+            });
+        }
+
+        // ======================== G-4 helpers and test-only doubles ========================
+
+        private static string ArgValue(string[] args, string flag)
+        {
+            for (int i = 0; i < args.Length - 1; i++)
+            {
+                if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
+            }
+            return null;
+        }
+
+        private static async Task<int> RunBridgeStubAsync(string[] args)
+        {
+            string hostPipe = ArgValue(args, "--host-pipe");
+            if (string.IsNullOrWhiteSpace(hostPipe) || !hostPipe.StartsWith("SolidPilot.Test.", StringComparison.Ordinal))
+                return 2; // refuse non-test pipe names
+
+            string markerPath = Environment.GetEnvironmentVariable("PIL_G4_BRIDGE_MARKER");
+            if (!string.IsNullOrWhiteSpace(markerPath))
+            {
+                // Written immediately at startup so controller lifecycle tests learn exact child PID.
+                try { File.WriteAllText(markerPath, Process.GetCurrentProcess().Id.ToString()); } catch { }
+            }
+
+            using (var cts = new CancellationTokenSource())
+            {
+                Task stdinWatcher = Task.Run(() =>
+                {
+                    try { Console.In.Read(); } catch { }
+                    try { cts.Cancel(); } catch { }
+                });
+
+                DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+                while (DateTime.UtcNow < deadline && !cts.IsCancellationRequested)
+                {
+                    NamedPipeClientStream client = null;
+                    try
+                    {
+                        client = new NamedPipeClientStream(".", hostPipe, PipeDirection.InOut, PipeOptions.Asynchronous);
+                        using (var connectCts = new CancellationTokenSource(400))
+                        {
+                            await client.ConnectAsync(connectCts.Token).ConfigureAwait(false);
+                        }
+
+                        if (false) { }
+
+                        try
+                        {
+                            while (!cts.IsCancellationRequested)
+                            {
+                                byte[] frame = await IpcFraming.ReadFrameAsync(client, cts.Token).ConfigureAwait(false);
+                                if (frame == null) break; // EOF from Host
+                            }
+                        }
+                        catch (OperationCanceledException) { }
+                        catch (IOException) { }
+                        catch (ObjectDisposedException) { }
+                        finally
+                        {
+                            try { client.Dispose(); } catch { }
+                        }
+
+                        return 0; // clean exit on pipe close or cancellation
+                    }
+                    catch (Exception) when (DateTime.UtcNow < deadline && !cts.IsCancellationRequested)
+                    {
+                        if (client != null) { try { client.Dispose(); } catch { } }
+                        try { await Task.Delay(150, cts.Token).ConfigureAwait(false); } catch (OperationCanceledException) { return 0; }
+                    }
+                }
+
+                return 0;
+            }
+        }
+
+        private sealed class InMemoryAdapterSecretStore : IAdapterSecretStore
+        {
+            private readonly Dictionary<string, byte[]> _secrets = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+
+            public void Put(string adapterId, byte[] secret32)
+            {
+                byte[] copy = new byte[secret32.Length];
+                Buffer.BlockCopy(secret32, 0, copy, 0, secret32.Length);
+                _secrets[adapterId] = copy;
+            }
+
+            public Task<byte[]> GetSecretAsync(string adapterId, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                byte[] val;
+                if (adapterId != null && _secrets.TryGetValue(adapterId, out val))
+                {
+                    byte[] copy = new byte[val.Length];
+                    Buffer.BlockCopy(val, 0, copy, 0, val.Length);
+                    return Task.FromResult(copy);
+                }
+                return Task.FromResult<byte[]>(null);
+            }
+        }
+
+        private sealed class InMemoryAdapterRegistry : IAdapterRegistryRepository
+        {
+            private readonly Dictionary<string, PilAdapterRecord> _rows = new Dictionary<string, PilAdapterRecord>(StringComparer.Ordinal);
+
+            public int WriteCallCount; // incremented ONLY by Save/SetStatus (session must NEVER call these)
+            public bool SimulateStorageFailure;
+
+            public void SeedFixture(PilAdapterRecord rec)
+            {
+                _rows[rec.AdapterId] = Clone(rec);
+            }
+
+            public Task<PilAdapterRecord> GetAdapterAsync(string adapterId, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (SimulateStorageFailure)
+                    throw new IOException("Simulated storage unavailable for test.");
+                PilAdapterRecord r;
+                return Task.FromResult(adapterId != null && _rows.TryGetValue(adapterId, out r) ? Clone(r) : null);
+            }
+
+            public Task SaveAdapterAsync(PilAdapterRecord record, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref WriteCallCount);
+                _rows[record.AdapterId] = Clone(record);
+                return Task.CompletedTask;
+            }
+
+            public Task<bool> SetAdapterStatusAsync(string adapterId, string status, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref WriteCallCount);
+                if (_rows.ContainsKey(adapterId)) { _rows[adapterId].Status = status; return Task.FromResult(true); }
+                return Task.FromResult(false);
+            }
+
+            private static PilAdapterRecord Clone(PilAdapterRecord r)
+            {
+                return new PilAdapterRecord { AdapterId = r.AdapterId, AdapterKind = r.AdapterKind, Status = r.Status, CreatedUtc = r.CreatedUtc, UpdatedUtc = r.UpdatedUtc };
+            }
+        }
+
+        // Simulated AddIn model on test transport: reacts to link loss by stopping new operation intake (Suspended),
+        // cancelling local active-operation token best-effort and leaving outcome unknown (never auto-retrying).
+        private sealed class SimulatedAddInNode
+        {
+            private CancellationTokenSource _activeOperationCts;
+
+            public string State { get; private set; } = "Idle";
+            public bool CanAcceptOperations => string.Equals(State, "Ready", StringComparison.Ordinal);
+            public bool SafeCancelAttempted { get; private set; }
+            public bool OutcomeUnknownPendingSync { get; private set; }
+
+            public void OnSessionReady() { State = "Ready"; }
+
+            public void BeginSimulatedOperation()
+            {
+                _activeOperationCts = new CancellationTokenSource();
+            }
+
+            public string TryAcceptNewOperation()
+            {
+                return CanAcceptOperations ? "Accepted" : "Denied";
+            }
+
+            public void OnHostIpcLost()
+            {
+                // Step 3: stop accepting new operations immediately.
+                State = "Suspended";
+                // Step 4: attempt safe local cancellation of active operation token.
+                if (_activeOperationCts != null && !_activeOperationCts.IsCancellationRequested)
+                {
+                    try { _activeOperationCts.Cancel(); SafeCancelAttempted = true; } catch { SafeCancelAttempted = true; }
+                }
+                // Step 6: result of an interrupted operation remains unknown until later synchronization.
+                OutcomeUnknownPendingSync = true;
+            }
+        }
+
+        private static NamedPipeClientStream ConnectPipeClient(string pipeName, int timeoutMs = 5000)
+        {
+            var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            {
+                client.ConnectAsync(cts.Token).GetAwaiter().GetResult();
+            }
+            return client;
+        }
+
+        private static void SendPilEnvelope(Stream stream, IpcEnvelope env)
+        {
+            using (var cts = new CancellationTokenSource(5000))
+                IpcFraming.WriteFrameAsync(stream, PilMessageCodec.Encode(env), cts.Token).GetAwaiter().GetResult();
+        }
+
+        private static IpcEnvelope ReadPilEnvelopeOrNull(Stream stream, int timeoutMs = 5000)
+        {
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            {
+                try
+                {
+                    byte[] bytes = IpcFraming.ReadFrameAsync(stream, cts.Token).GetAwaiter().GetResult();
+                    return bytes == null ? null : PilMessageCodec.DecodeEnvelope(bytes);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new TimeoutException("Timed out reading PIL envelope after " + timeoutMs + " ms.");
+                }
+                catch (IOException)
+                {
+                    // Broken/closed Windows named pipe (ERROR_PIPE_NOT_CONNECTED / broken pipe) == peer closed pipe.
+                    return null;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return null;
+                }
+            }
+        }
+
+        private static PilHelloPayload MakeHello(string adapterId, string instanceId, string bridgeInstanceId)
+        {
+            return new PilHelloPayload
+            {
+                AdapterKind = "solidworks",
+                AdapterInstanceId = instanceId,
+                ClientNonce = PilCryptoPrimitives.GenerateBase64UrlRandom32(),
+                AdapterId = adapterId,
+                BridgeInstanceId = bridgeInstanceId,
+                ClientVersion = "test-bridge-1.0"
+            };
+        }
+
+        // Performs client handshake through PilHello -> PilChallenge -> PilAuthResponse and returns final envelope
+        // (PilAuthResult or PilError or null on EOF). ClientProof uses proofSecret (for wrong-key negative tests).
+        private static IpcEnvelope RunClientHandshakeToAuthResult(
+            Stream s, string adapterId, string instanceId, string bridgeInstanceId, byte[] proofSecret, out PilChallengePayload challenge, out string capturedHelloRequestId)
+        {
+            PilHelloPayload hello = MakeHello(adapterId, instanceId, bridgeInstanceId);
+            string helloReqId = Guid.NewGuid().ToString("N");
+            capturedHelloRequestId = helloReqId;
+            challenge = null;
+
+            SendPilEnvelope(s, PilMessageCodec.Create(PilMessageTypes.PilHello, helloReqId, hello));
+            IpcEnvelope challengeEnv = ReadPilEnvelopeOrNull(s, 5000);
+            if (challengeEnv == null || challengeEnv.MessageType != PilMessageTypes.PilChallenge)
+                return challengeEnv;
+
+            challenge = PilMessageCodec.GetPayload<PilChallengePayload>(challengeEnv);
+            string serverExpected = PilCryptoPrimitives.ComputeServerProofBase64Url(
+                PilTestSecretFixture.GetTestSecret(adapterId), adapterId, instanceId, bridgeInstanceId, hello.ClientNonce, challenge.ServerNonce);
+            if (challenge.ServerProof == null || challenge.ServerProof != serverExpected)
+                throw new InvalidOperationException("ServerProof verification failed in test client (server HMAC mismatch).");
+
+            byte[] secret = proofSecret ?? PilTestSecretFixture.GetTestSecret(adapterId);
+            string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(
+                secret, adapterId, instanceId, bridgeInstanceId, hello.ClientNonce, challenge.ServerNonce);
+
+            SendPilEnvelope(s, PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"),
+                new PilAuthResponsePayload { AdapterInstanceId = instanceId, ClientProof = proof }));
+
+            return ReadPilEnvelopeOrNull(s, 5000);
+        }
+
+        private static IpcEnvelope DoClientRegistration(Stream s, string adapterId, string instanceId, string bridgeInstanceId, int contractVersion = 1, List<string> caps = null)
+        {
+            var reg = new AdapterRegistrationPayload
+            {
+                AdapterId = adapterId,
+                AdapterInstanceId = instanceId,
+                AdapterKind = "solidworks",
+                ContractVersion = contractVersion,
+                BridgeInstanceId = bridgeInstanceId,
+                Capabilities = caps ?? new List<string> { "Diagnostic.Ping", "Diagnostic.GetCadStatus" }
+            };
+            SendPilEnvelope(s, PilMessageCodec.Create(PilMessageTypes.AdapterRegistration, Guid.NewGuid().ToString("N"), reg));
+            return ReadPilEnvelopeOrNull(s, 5000);
+        }
+
+        private static List<PilPermissionRule> FoundationAllowRules()
+        {
+            return new List<PilPermissionRule>
+            {
+                new PilPermissionRule { Command = "Diagnostic.Ping", Effect = PilPermissionEffects.Allow, Scope = PilPermissionScopes.Session },
+                new PilPermissionRule { Command = "Diagnostic.GetCadStatus", Effect = PilPermissionEffects.Allow, Scope = PilPermissionScopes.ActiveDocument }
+            };
+        }
+
+        private static PilBridgeSessionOptions DefaultTestSessionOptions()
+        {
+            return new PilBridgeSessionOptions
+            {
+                TestOnlyMode = true,
+                PreAuthTimeout = TimeSpan.FromSeconds(5),
+                PermissionRules = FoundationAllowRules()
+            };
+        }
+
+        // Runs an in-process PilBridgeServer on a unique SolidPilot.Test.Bridge.<guid> pipe and disposes/cancels in finally.
+        private static void WithInProcessBridgeServer(
+            IAdapterRegistryRepository registry,
+            bool withTestSecretStore,
+            Func<string, IPairingConsentProvider> consentProviderFactory,
+            PilBridgeSessionOptions sessionOptions,
+            PilBridgeServerOptions serverOptions,
+            Action<string, List<PilBridgeSession>, PilBridgeServer> testBody)
+        {
+            string pipeName = "SolidPilot.Test.Bridge." + Guid.NewGuid().ToString("N");
+            var sessions = new List<PilBridgeSession>();
+            var sessionsLock = new object();
+            IAdapterSecretStore svcSecretStore = withTestSecretStore ? new DeterministicInMemorySecretStore() : null;
+            var handshake = new PilHandshakeService(svcSecretStore);
+            var opts = sessionOptions ?? DefaultTestSessionOptions();
+            IPairingConsentProvider consent = consentProviderFactory != null ? consentProviderFactory(pipeName) : null;
+
+            var server = new PilBridgeServer(pipeName, (stream, ct) =>
+            {
+                var session = new PilBridgeSession(stream, pipeName, handshake, registry, consent, opts);
+                lock (sessionsLock) sessions.Add(session);
+                return session;
+            }, serverOptions);
+
+            using (var cts = new CancellationTokenSource())
+            {
+                Task serverTask = Task.Run(async () =>
+                {
+                    try { await server.RunAsync(cts.Token); } catch (OperationCanceledException) { } catch (PilIntegrationException) { }
+                });
+
+                try
+                {
+                    testBody(pipeName, sessions, server);
+                }
+                finally
+                {
+                    try { cts.Cancel(); } catch { }
+                    Task.WhenAny(serverTask, Task.Delay(TimeSpan.FromSeconds(8))).GetAwaiter().GetResult();
+                }
+            }
+        }
+
+        private static List<PilBridgeSession> GetSessionsSnapshot(List<PilBridgeSession> sessions)
+        {
+            lock (sessions) return new List<PilBridgeSession>(sessions);
+        }
+
+        private static bool WaitUntil(Func<bool> condition, int timeoutMs)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (condition()) return true;
+                Task.Delay(30).GetAwaiter().GetResult();
+            }
+            return condition();
+        }
+
+        private static bool TryGetProcessExited(int pid)
+        {
+            try
+            {
+                using (var p = Process.GetProcessById(pid))
+                    return p.HasExited;
+            }
+            catch (ArgumentException)
+            {
+                return true; // process no longer exists
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+        }
+
+        private static void KillProcessQuietly(Process p)
+        {
+            try
+            {
+                if (p != null && !p.HasExited)
+                {
+                    p.Kill();
+                    p.WaitForExit(5000);
+                }
+            }
+            catch { }
+        }
+
+        // Simulated Bridge client that can serve a single Host-initiated diagnostic request (reads command from pipe and answers).
+        private static void AnswerOneCadStatusOrPingOnPipe(Stream pipeStream, string resultStatus, int timeoutMs = 5000)
+        {
+            IpcEnvelope cmd = ReadPilEnvelopeOrNull(pipeStream, timeoutMs);
+            if (cmd == null) throw new InvalidOperationException("Expected command from Host on Bridge pipe, got EOF.");
+
+            if (cmd.MessageType == PilMessageTypes.PilGetCadStatus)
+            {
+                var req = PilMessageCodec.GetPayload<PilGetCadStatusRequestPayload>(cmd);
+                SendPilEnvelope(pipeStream, PilMessageCodec.Create(PilMessageTypes.PilGetCadStatusResponse, cmd.RequestId,
+                    new PilGetCadStatusResponsePayload
+                    {
+                        OperationId = req.OperationId,
+                        Status = resultStatus ?? PilOperationStatuses.Completed,
+                        ModelStateUnknown = false,
+                        CompletedUtc = DateTime.UtcNow.ToString("O"),
+                        ActiveDocumentTitle = "SimulatedDoc.SLDPRT",
+                        ActiveDocumentKind = "part"
+                    }));
+            }
+            else if (cmd.MessageType == PilMessageTypes.PilPing)
+            {
+                var req = PilMessageCodec.GetPayload<PilPingRequestPayload>(cmd);
+                SendPilEnvelope(pipeStream, PilMessageCodec.Create(PilMessageTypes.PilPingResponse, cmd.RequestId,
+                    new PilPingResponsePayload
+                    {
+                        Echo = req.Message,
+                        ResponderRole = "Bridge",
+                        RespondedUtc = DateTime.UtcNow.ToString("O")
+                    }));
+            }
+        }
+
+        private sealed class DeterministicInMemorySecretStore : IAdapterSecretStore
+        {
+            public Task<byte[]> GetSecretAsync(string adapterId, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                byte[] s = string.IsNullOrWhiteSpace(adapterId) ? null : PilTestSecretFixture.GetTestSecret(adapterId);
+                return Task.FromResult(s);
+            }
+        }
+
+        private static void TestG4CryptoAndSequenceGroup()
+        {
+            RunTest("CSPRNG secrets/nonces (32 bytes) and Base64URL without padding canonical encoding", () =>
+            {
+                byte[] s1 = PilTestSecretFixture.GenerateRandomSecret32();
+                byte[] s2 = PilTestSecretFixture.GenerateRandomSecret32();
+                Check(s1.Length == 32 && s2.Length == 32, "Secret is exactly 32 bytes");
+                Check(!s1.SequenceEqual(s2), "Two CSPRNG secrets differ");
+                Check(PilAdapterSecretTargets.BuildTargetName("12345678-1234-1234-1234-123456789abc") == "SolidPilot.Pil.Adapter.12345678-1234-1234-1234-123456789abc", "Credential target naming helper pure string format");
+
+                string n = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                Check(n.Length == 43 && !n.Contains("=") && !n.Contains("+") && !n.Contains("/"), "32-byte Base64URL has 43 chars and no padding/std chars");
+                byte[] decoded = PilCryptoPrimitives.DecodeNonce32(n);
+                Check(decoded.Length == 32 && PilCryptoPrimitives.EncodeBase64Url(decoded) == n, "Base64URL round-trip exact and canonical");
+
+                foreach (string bad in new string[] { "", null, n + "=", n + "==", "ab+c", "ab/c", "abc!", "A" })
+                {
+                    bool rejected = false;
+                    try { PilCryptoPrimitives.DecodeBase64UrlCanonical(bad); } catch (Exception) { rejected = true; }
+                    Check(rejected, "Non-canonical/invalid Base64URL rejected: " + (bad ?? "<null>"));
+                }
+
+                // 31 bytes decodes to 31 -> DecodeNonce32 must reject because nonce must be exactly 32 bytes
+                string nonce31 = PilCryptoPrimitives.EncodeBase64Url(new byte[31]);
+                bool shortRejected = false;
+                try { PilCryptoPrimitives.DecodeNonce32(nonce31); } catch (Exception) { shortRejected = true; }
+                Check(shortRejected, "31-byte Base64URL rejected as nonce");
+            });
+
+            RunTest("HMAC-SHA256 proofs are 32-byte Base64URL, bound to MessageType, purpose, IDs, nonces and protocol domain", () =>
+            {
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                byte[] key = PilTestSecretFixture.GenerateRandomSecret32();
+
+                string cp1 = PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, sn);
+                string cp2 = PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, sn);
+                string sp = PilCryptoPrimitives.ComputeServerProofBase64Url(key, aid, iid, bid, cn, sn);
+                Check(cp1 == cp2, "HMAC proof deterministic for identical inputs");
+                Check(cp1.Length == 43 && !cp1.Contains("="), "HMAC proof is 32-byte Base64URL without padding");
+                Check(cp1 != sp, "ClientProof and ServerProof differ for identical nonces (purpose/label separation)");
+
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, NewLowerGuid(), iid, bid, cn, sn), "Proof bound to AdapterId");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, NewLowerGuid(), bid, cn, sn), "Proof bound to AdapterInstanceId");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, NewLowerGuid(), cn, sn), "Proof bound to BridgeInstanceId");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn), "Proof bound to ClientNonce");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, PilCryptoPrimitives.GenerateBase64UrlRandom32()), "Proof bound to ServerNonce");
+
+                bool paddedNonceRejected = false;
+                try { PilCryptoPrimitives.ComputeClientProof(key, aid, iid, bid, cn + "=", sn); } catch (Exception) { paddedNonceRejected = true; }
+                Check(paddedNonceRejected, "Padded non-canonical nonce rejected by proof builder");
+
+                // HKDF-SHA256 session key derivation
+                byte[] k1 = PilCryptoPrimitives.DeriveSessionKey(key, PilCryptoPrimitives.DecodeNonce32(cn), PilCryptoPrimitives.DecodeNonce32(sn));
+                byte[] k2 = PilCryptoPrimitives.DeriveSessionKey(key, PilCryptoPrimitives.DecodeNonce32(cn), PilCryptoPrimitives.DecodeNonce32(sn));
+                Check(k1.Length == 32 && k1.SequenceEqual(k2), "HKDF-SHA256 derives deterministic 32-byte session key");
+                byte[] k3 = PilCryptoPrimitives.DeriveSessionKey(key, PilCryptoPrimitives.DecodeNonce32(cn), PilCryptoPrimitives.DecodeNonce32(PilCryptoPrimitives.GenerateBase64UrlRandom32()));
+                Check(!k1.SequenceEqual(k3), "Session key differs with fresh ServerNonce (forward key separation)");
+            });
+
+            RunTest("Strict monotonic 64-bit sequence model: separate per direction, repeated/smaller rejected", () =>
+            {
+                var hostToBridge = new PilSessionSequenceGuard("HostToBridge");
+                var bridgeToHost = new PilSessionSequenceGuard("BridgeToHost");
+
+                Check(bridgeToHost.TryAcceptInbound(1), "First inbound sequence 1 accepted");
+                Check(!bridgeToHost.TryAcceptInbound(1), "Repeated inbound sequence 1 rejected");
+                Check(!bridgeToHost.TryAcceptInbound(0), "Zero inbound sequence rejected");
+                Check(!bridgeToHost.TryAcceptInbound(-5), "Negative sequence rejected");
+                Check(!bridgeToHost.TryAcceptInbound(0), "Smaller sequence rejected");
+                Check(bridgeToHost.TryAcceptInbound(5), "Higher inbound sequence 5 accepted (skip ahead monotonic)");
+                Check(!bridgeToHost.TryAcceptInbound(3), "Smaller sequence 3 after 5 rejected");
+                Check(bridgeToHost.LastInboundSequence == 5, "Rejected sequences never mutate last accepted sequence");
+
+                // Separate direction counters unaffected
+                Check(hostToBridge.LastInboundSequence == 0, "Opposite direction inbound counter independent");
+                Check(hostToBridge.TryAcceptInbound(1), "Opposite direction starts its own sequence at 1");
+                Check(bridgeToHost.NextOutbound() == 1 && bridgeToHost.NextOutbound() == 2, "Outbound counter increments independently from inbound");
+                Check(bridgeToHost.LastInboundSequence == 5, "Outbound counter does not affect inbound counter");
+            });
+        }
+
+        private sealed class DenyConsentProvider : IPairingConsentProvider
+        {
+            public bool HasExplicitConsent(string adapterId, string consentMode) { return false; }
+        }
+
+        private static void TestG4PairingAndSecretBoundaryGroup()
+        {
+            RunTest("IAdapterSecretStore interface exists without Win32 Credential Manager implementation; tests in-memory", () =>
+            {
+                var asm = typeof(IAdapterSecretStore).Assembly;
+                Type[] implTypes = asm.GetTypes().Where(t => t.IsClass && !t.IsAbstract && typeof(IAdapterSecretStore).IsAssignableFrom(t)).ToArray();
+                Check(implTypes.Length == 1 && implTypes[0].FullName == "SolidPilot.ApplicationHost.Integration.PilTestFixtureSecretStore" && !implTypes[0].IsPublic,
+                    "Only internal deterministic test fixture store exists at G-4 (no public or CM-backed store class implemented)");
+            });
+
+            RunTest("PilPairingService one-time 256-bit grant, 5 min TTL via injected clock, no PilAdapters write access", () =>
+            {
+                // Reflection: service cannot touch PilAdapters (no repository field/constructor param)
+                foreach (FieldInfo f in typeof(PilPairingService).GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+                    Check(!typeof(IAdapterRegistryRepository).IsAssignableFrom(f.FieldType), "PilPairingService field has no registry repository access: " + f.Name);
+                foreach (ConstructorInfo c in typeof(PilPairingService).GetConstructors())
+                    foreach (ParameterInfo p in c.GetParameters())
+                        Check(p.ParameterType != typeof(IAdapterRegistryRepository), "PilPairingService constructor takes no registry repository");
+                Check(PilPairingService.PairingGrantTtlSeconds == 300, "PairingGrant TTL constant is 5 minutes = 300 s");
+
+                string pipeName = "SolidPilot.Test.Pairing." + Guid.NewGuid().ToString("N");
+                DateTimeOffset now = new DateTimeOffset(2026, 12, 28, 12, 0, 0, TimeSpan.Zero);
+                var clock = new Func<DateTimeOffset>(() => now);
+
+                var svc = new PilPairingService(pipeName, new TestOnlyPairingConsentProvider(pipeName), clock, testMode: true);
+                string adapterId = NewLowerGuid();
+
+                // TestOnly grant lifecycle: 32-byte base64url token, single atomic redemption
+                string token = svc.CreateTestOnlyGrantAsync(adapterId, CancellationToken.None).GetAwaiter().GetResult();
+                Check(token.Length == 43 && !token.Contains("="), "PairingGrant is 256-bit Base64URL (43 chars, no padding)");
+                bool firstOk = false;
+                try { svc.RedeemAsync(token, adapterId, PilPairingConsentModes.TestOnly, CancellationToken.None).GetAwaiter().GetResult(); firstOk = true; } catch { }
+                Check(firstOk, "First redemption of valid grant succeeds");
+
+                bool secondFailed = false;
+                try { svc.RedeemAsync(token, adapterId, PilPairingConsentModes.TestOnly, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (PilIntegrationException ex) { secondFailed = ex.Code == PilIntegrationErrorCodes.PairingGrantInvalid; }
+                Check(secondFailed, "Second redemption of same one-time grant fails (PairingGrantInvalid)");
+
+                // TTL 5 minutes expiry with fake clock (no sleeping!)
+                string token2 = svc.CreateTestOnlyGrantAsync(adapterId, CancellationToken.None).GetAwaiter().GetResult();
+                now = now.AddSeconds(PilPairingService.PairingGrantTtlSeconds - 1); // 4 min 59 s — still valid
+                bool validBeforeTtl = false;
+                try { svc.RedeemAsync(token2, adapterId, PilPairingConsentModes.TestOnly, CancellationToken.None).GetAwaiter().GetResult(); validBeforeTtl = true; } catch { }
+                Check(validBeforeTtl, "Grant valid 1 s before 5-minute TTL");
+
+                DateTimeOffset token3CreatedAt = now; // capture exact creation time of token3 for TTL check
+                string token3 = svc.CreateTestOnlyGrantAsync(adapterId, CancellationToken.None).GetAwaiter().GetResult();
+                now = token3CreatedAt.AddSeconds(PilPairingService.PairingGrantTtlSeconds); // exact TTL boundary for token3
+                bool expiredFailed = false;
+                try { svc.RedeemAsync(token3, adapterId, PilPairingConsentModes.TestOnly, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (PilIntegrationException ex) { expiredFailed = ex.Code == PilIntegrationErrorCodes.PairingGrantExpired; }
+                Check(expiredFailed, "Grant rejected at 5-minute TTL boundary with PairingGrantExpired");
+
+                // Wrong AdapterId cannot redeem someone else's grant
+                string token4 = svc.CreateTestOnlyGrantAsync(adapterId, CancellationToken.None).GetAwaiter().GetResult();
+                bool wrongAdapterFailed = false;
+                try { svc.RedeemAsync(token4, NewLowerGuid(), PilPairingConsentModes.TestOnly, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (PilIntegrationException ex) { wrongAdapterFailed = ex.Code == PilIntegrationErrorCodes.PairingGrantInvalid; }
+                Check(wrongAdapterFailed, "Grant presented for wrong AdapterId rejected");
+
+                // TestOnly consent provider cannot grant UserApproved consent
+                bool userApprovedDeniedByTestProvider = false;
+                try { svc.RedeemAsync(token4, adapterId, PilPairingConsentModes.UserApproved, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (PilIntegrationException ex) { userApprovedDeniedByTestProvider = ex.Code == PilIntegrationErrorCodes.PairingConsentDenied; }
+                Check(userApprovedDeniedByTestProvider, "TestOnly provider cannot satisfy UserApproved consent");
+
+                // TestMode hard-confined to SolidPilot.Test.* pipes
+                bool nonTestPipeRejected = false;
+                try { var bad = new PilPairingService("SolidPilot.ProductionPipe", new TestOnlyPairingConsentProvider("SolidPilot.Test.X"), null, true); }
+                catch (ArgumentException) { nonTestPipeRejected = true; }
+                Check(nonTestPipeRejected, "PilPairingService(testMode=true) refuses non SolidPilot.Test.* pipe name");
+
+                bool testProviderNonTestRejected = false;
+                try { var p = new TestOnlyPairingConsentProvider("ProductionPipe"); } catch (ArgumentException) { testProviderNonTestRejected = true; }
+                Check(testProviderNonTestRejected, "TestOnlyPairingConsentProvider refuses non-test pipe name");
+            });
+        }
+
+        private static void TestG4SessionScenariosGroup()
+        {
+            Func<string, IPairingConsentProvider> testConsent = name => new TestOnlyPairingConsentProvider(name);
+
+            RunTest("1. Successful handshake PilHello->PilChallenge->PilAuthResponse->PilAuthResult, Ready and policy-gated diagnostics", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = PilAdapterStatuses.Active, CreatedUtc = "t0", UpdatedUtc = "t0" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        // Before handshake: session exists in PreAuth and GetCadStatus is rejected without dispatch
+                        Check(WaitUntil(() => GetSessionsSnapshot(sessions).Count == 1, 2000), "Host session created on pipe connect");
+
+                        PilChallengePayload challenge;
+                        string helloReqId;
+                        IpcEnvelope authEnv = RunClientHandshakeToAuthResult(client, aid, iid, bid, null, out challenge, out helloReqId);
+                        Check(authEnv != null && authEnv.MessageType == PilMessageTypes.PilAuthResult, "Received PilAuthResult after PilAuthResponse");
+                        PilAuthResultPayload auth = PilMessageCodec.GetPayload<PilAuthResultPayload>(authEnv);
+                        Check(auth.Success && auth.State == PilConnectionStates.Authenticated && auth.AdapterId == aid, "PilAuthResult Success=true State=Authenticated");
+
+                        // ServerProof was already cryptographically verified by helper RunClientHandshakeToAuthResult
+                        Check(!string.IsNullOrWhiteSpace(challenge.ServerProof), "ServerProof present and verified by client against shared test secret");
+
+                        // Before registration session is Authenticated, NOT Ready: Host diagnostic command rejected without transport write
+                        PilBridgeSession hostSession = server.LastSession;
+                        Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Authenticated, 2000), "Host session in Authenticated state before registration");
+                        PilSessionCommandResult early = hostSession.GetCadStatusAsync(true, CancellationToken.None).GetAwaiter().GetResult();
+                        Check(early.Status == "Rejected" && hostSession.CommandDispatchCount == 0, "Before Ready Host GetCadStatus rejected without writing to transport (V1 criterion 2)");
+
+                        IpcEnvelope regEnv = DoClientRegistration(client, aid, iid, bid);
+                        Check(regEnv != null && regEnv.MessageType == PilMessageTypes.AdapterRegistrationResult, "Received AdapterRegistrationResult");
+                        var regRes = PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(regEnv);
+                        Check(regRes.Accepted && regRes.State == PilConnectionStates.Ready && string.Equals(regRes.HostSessionId, hostSession.HostSessionId, StringComparison.Ordinal), "Registration accepted -> Ready with session HostSessionId");
+                        Check(Guid.ParseExact(regRes.HostSessionId, "D") != Guid.Empty && regRes.HostSessionId == regRes.HostSessionId.ToLowerInvariant(), "HostSessionId canonical lowercase GUID");
+
+                        // Host can now send Diagnostc.GetCadStatus once in Ready and receive matching Completed response
+                        var diagTask = hostSession.GetCadStatusAsync(true, CancellationToken.None);
+                        AnswerOneCadStatusOrPingOnPipe(client, PilOperationStatuses.Completed, 5000);
+                        PilSessionCommandResult diagRes = diagTask.GetAwaiter().GetResult();
+                        Check(diagRes.Status == PilOperationStatuses.Completed && hostSession.CommandDispatchCount == 1, "Ready GetCadStatus dispatched once and completed");
+
+                        Check(registry.WriteCallCount == 0, "Session/Bridge never wrote to adapter registry (WriteCallCount == 0)");
+                    }
+
+                    Check(WaitUntil(() => server.LastSession != null && server.LastSession.IsTerminated, 3000), "Host session terminates cleanly on client close");
+                    Check(server.LastSession.SessionState == PilConnectionStates.Disconnected, "Closed session state is terminal Disconnected");
+                });
+            });
+
+            RunTest("2. ProtocolVersion mismatch rejected on envelope validation (no Ready)", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        PilHelloPayload hello = MakeHello(aid, NewLowerGuid(), NewLowerGuid());
+                        var env = PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), hello);
+                        env.ProtocolVersion = PilProtocol.ProtocolVersion + 99; // wrong version
+                        SendPilEnvelope(client, env);
+
+                        IpcEnvelope resp = ReadPilEnvelopeOrNull(client, 4000);
+                        if (resp != null)
+                        {
+                            Check(resp.MessageType == PilMessageTypes.PilError, "Mismatch version answered with PilError");
+                            var err = PilMessageCodec.GetPayload<PilErrorPayload>(resp);
+                            Check(err.ErrorCode == PilErrorCodes.UnsupportedProtocolVersion, "PilError code UnsupportedProtocolVersion, got " + err.ErrorCode);
+                        }
+                        else Check(true, "Server closed pipe on version mismatch");
+                        IpcEnvelope next = ReadPilEnvelopeOrNull(client, 3000);
+                        Check(next == null, "Pipe closed by Host after ProtocolVersion mismatch (EOF)");
+                    }
+                    Check(WaitUntil(() => server.LastSession != null && server.LastSession.IsTerminated, 3000), "Mismatch session terminated");
+                    Check(server.LastSession.SessionState != PilConnectionStates.Ready, "Mismatch session never Ready");
+                });
+            });
+
+            RunTest("3, 4, 5. Incorrect AdapterId / AdapterInstanceId / BridgeInstanceId rejected (format and identity mismatch)", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                // 3. Non-GUID AdapterId in PilHello
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        var badHello = MakeHello("not-a-guid", iid, bid);
+                        SendPilEnvelope(client, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), badHello));
+                        IpcEnvelope r = ReadPilEnvelopeOrNull(client, 4000);
+                        Check(r != null && r.MessageType == PilMessageTypes.PilError, "Invalid AdapterId format -> PilError");
+                        Check(WaitUntil(() => server.LastSession != null && server.LastSession.IsTerminated, 3000) && server.LastSession.SessionState != PilConnectionStates.Ready, "Invalid AdapterId session closed, not Ready");
+                    }
+                });
+
+                // 4a. Non-GUID AdapterInstanceId in PilHello; 5. Non-canonical (uppercase) BridgeInstanceId in PilHello
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var c1 = ConnectPipeClient(pipe))
+                    {
+                        SendPilEnvelope(c1, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), MakeHello(aid, "BAD-GUID", bid)));
+                        Check(ReadPilEnvelopeOrNull(c1, 4000).MessageType == PilMessageTypes.PilError, "Non-GUID AdapterInstanceId rejected");
+                    }
+                    using (var c2 = ConnectPipeClient(pipe))
+                    {
+                        SendPilEnvelope(c2, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), MakeHello(aid, iid, bid.ToUpperInvariant())));
+                        IpcEnvelope r2 = ReadPilEnvelopeOrNull(c2, 4000);
+                        Check(r2 == null || r2.MessageType == PilMessageTypes.PilError, "Uppercase non-canonical BridgeInstanceId rejected");
+                    }
+                    using (var c3 = ConnectPipeClient(pipe))
+                    {
+                        var missingBid = MakeHello(aid, iid, bid);
+                        missingBid.BridgeInstanceId = null;
+                        SendPilEnvelope(c3, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), missingBid));
+                        Check(ReadPilEnvelopeOrNull(c3, 4000).MessageType == PilMessageTypes.PilError, "Missing BridgeInstanceId rejected on handshake");
+                    }
+                });
+
+                // 4b. AdapterInstanceId mismatch between PilHello and PilAuthResponse -> explicit AuthResult failure
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        PilHelloPayload hello = MakeHello(aid, iid, bid);
+                        SendPilEnvelope(client, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), hello));
+                        var ch = PilMessageCodec.GetPayload<PilChallengePayload>(ReadPilEnvelopeOrNull(client));
+                        string otherId = NewLowerGuid();
+                        string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, otherId, bid, hello.ClientNonce, ch.ServerNonce);
+                        SendPilEnvelope(client, PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"), new PilAuthResponsePayload { AdapterInstanceId = otherId, ClientProof = proof }));
+                        IpcEnvelope resEnv = ReadPilEnvelopeOrNull(client, 4000);
+                        Check(resEnv != null && resEnv.MessageType == PilMessageTypes.PilAuthResult, "Mismatch AdapterInstanceId answered with PilAuthResult");
+                        var res = PilMessageCodec.GetPayload<PilAuthResultPayload>(resEnv);
+                        Check(!res.Success && !string.IsNullOrEmpty(res.ErrorCode) && res.State == PilConnectionStates.Disconnected, "Mismatch AdapterInstanceId -> Success=false and Disconnected");
+                    }
+                });
+
+                // 3b/5b. Valid different AdapterId or BridgeInstanceId on AdapterRegistration vs handshake -> registration denied
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string reqId;
+                        IpcEnvelope a = RunClientHandshakeToAuthResult(client, aid, iid, bid, null, out ch, out reqId);
+                        Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success, "Handshake auth succeeded");
+                        string differentAdapterId = NewLowerGuid();
+                        IpcEnvelope regRes = DoClientRegistration(client, differentAdapterId, iid, bid);
+                        Check(regRes != null && regRes.MessageType == PilMessageTypes.AdapterRegistrationResult, "Denied registration returns AdapterRegistrationResult");
+                        Check(!PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(regRes).Accepted, "Mismatched AdapterId on registration rejected (Accepted=false)");
+                        Check(WaitUntil(() => server.LastSession.IsTerminated, 3000) && server.LastSession.SessionState != PilConnectionStates.Ready, "Session never Ready on AdapterId mismatch");
+                    }
+                    using (var client2 = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch2;
+                        string rid2;
+                        IpcEnvelope a2 = RunClientHandshakeToAuthResult(client2, aid, iid, bid, null, out ch2, out rid2);
+                        Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(a2).Success, "Second handshake for BridgeInstanceId mismatch succeeded");
+                        IpcEnvelope regRes2 = DoClientRegistration(client2, aid, iid, NewLowerGuid()); // different BridgeInstanceId
+                        Check(regRes2 != null && regRes2.MessageType == PilMessageTypes.AdapterRegistrationResult, "Denied registration (BridgeInstanceId mismatch) returned");
+                        Check(!PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(regRes2).Accepted, "Mismatched BridgeInstanceId on registration rejected (Accepted=false)");
+                    }
+                });
+            });
+
+            RunTest("6. Unknown MessageType and UI HostShutdownRequest on Bridge pipe rejected without affecting Host", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    string[] unknownTypes = { "Unknown.Command", IpcMessageTypes.HostShutdownRequest, IpcMessageTypes.ChatCompletionRequest };
+                    foreach (string mt in unknownTypes)
+                    {
+                        using (var client = ConnectPipeClient(pipe))
+                        {
+                            var env = new IpcEnvelope { ProtocolVersion = PilProtocol.ProtocolVersion, MessageId = NewLowerGuid(), MessageType = mt, RequestId = NewLowerGuid(), Payload = "{}" };
+                            SendPilEnvelope(client, env);
+                            IpcEnvelope resp = ReadPilEnvelopeOrNull(client, 4000);
+                            if (resp != null)
+                            {
+                                Check(resp.MessageType == PilMessageTypes.PilError, "Unknown/UI MessageType answered with PilError: " + mt);
+                                Check(PilMessageCodec.GetPayload<PilErrorPayload>(resp).ErrorCode == PilErrorCodes.UnknownMessageType, "ErrorCode UnknownMessageType for " + mt);
+                            }
+                            else Check(true, "Closed directly on unknown MessageType: " + mt);
+                            Check(ReadPilEnvelopeOrNull(client, 3000) == null, "Bridge pipe closed for disallowed MessageType: " + mt);
+                        }
+                    }
+
+                    // Host server itself stayed alive and accepts a fresh valid session afterwards (Host NOT shut down)
+                    using (var good = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        IpcEnvelope a = RunClientHandshakeToAuthResult(good, aid, iid, bid, null, out ch, out rid);
+                        Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success, "After UI HostShutdownRequest attempt on Bridge pipe, new valid client still authenticates");
+                        IpcEnvelope rr = DoClientRegistration(good, aid, iid, bid);
+                        Check(PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr).Accepted, "New client reaches Ready after rejected HostShutdownRequest on Bridge pipe");
+                    }
+                });
+            });
+
+            RunTest("7, 8. Incorrect handshake order and wrong HMAC ClientProof rejected; replay of old handshake rejected", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    // Wrong HMAC secret -> PilAuthResult Success=false AuthFailed
+                    using (var badKey = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        IpcEnvelope authEnv = RunClientHandshakeToAuthResult(badKey, aid, iid, bid, PilTestSecretFixture.GenerateRandomSecret32(), out ch, out rid);
+                        Check(authEnv != null && authEnv.MessageType == PilMessageTypes.PilAuthResult, "Bad proof returns PilAuthResult");
+                        var r = PilMessageCodec.GetPayload<PilAuthResultPayload>(authEnv);
+                        Check(!r.Success && r.ErrorCode == PilErrorCodes.AuthFailed && r.State == PilConnectionStates.Disconnected, "Wrong secret ClientProof -> AuthFailed Disconnected");
+                    }
+
+                    // Out-of-order PilAuthResponse first -> rejected
+                    using (var orderClient = ConnectPipeClient(pipe))
+                    {
+                        SendPilEnvelope(orderClient, PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"), new PilAuthResponsePayload { AdapterInstanceId = iid, ClientProof = PilCryptoPrimitives.GenerateBase64UrlRandom32() }));
+                        IpcEnvelope r = ReadPilEnvelopeOrNull(orderClient, 4000);
+                        Check(r == null || r.MessageType == PilMessageTypes.PilError, "Out-of-order PilAuthResponse before PilHello rejected");
+                    }
+
+                    // Repeated PilHello after PilChallenge (handshake replay) -> rejected
+                    using (var dupHello = ConnectPipeClient(pipe))
+                    {
+                        SendPilEnvelope(dupHello, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), MakeHello(aid, iid, bid)));
+                        ReadPilEnvelopeOrNull(dupHello);
+                        SendPilEnvelope(dupHello, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), MakeHello(aid, iid, bid)));
+                        IpcEnvelope r = ReadPilEnvelopeOrNull(dupHello, 4000);
+                        Check(r == null || r.MessageType == PilMessageTypes.PilError, "Repeated PilHello mid-handshake rejected");
+                    }
+
+                    // Wire-level replay of captured ClientProof from previous session against NEW ServerNonce -> AuthFailed
+                    IpcEnvelope replayAuth = null;
+                    string savedClientNonce = null, savedServerNonce = null;
+                    using (var first = ConnectPipeClient(pipe))
+                    {
+                        PilHelloPayload hello = MakeHello(aid, iid, bid);
+                        SendPilEnvelope(first, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), hello));
+                        savedClientNonce = hello.ClientNonce;
+                        IpcEnvelope chEnv = ReadPilEnvelopeOrNull(first);
+                        var ch = PilMessageCodec.GetPayload<PilChallengePayload>(chEnv);
+                        savedServerNonce = ch.ServerNonce;
+                        string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, iid, bid, savedClientNonce, savedServerNonce);
+                        replayAuth = PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"), new PilAuthResponsePayload { AdapterInstanceId = iid, ClientProof = proof });
+                        SendPilEnvelope(first, replayAuth);
+                        Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(ReadPilEnvelopeOrNull(first)).Success, "Original session authenticated");
+                        // Replaying the same PilAuthResponse immediately after authentication (post-auth) -> state machine rejects
+                        SendPilEnvelope(first, replayAuth);
+                        IpcEnvelope afterReplay = ReadPilEnvelopeOrNull(first, 4000);
+                        Check(afterReplay == null || afterReplay.MessageType == PilMessageTypes.PilError, "Immediate replay of PilAuthResponse after auth rejected");
+                    }
+
+                    Check(savedClientNonce != null && savedServerNonce != null, "First session completed before cross-connection replay test");
+
+                    // New connection gets fresh ServerNonce; replayed old ClientProof fails HMAC binding
+                    using (var attacker = ConnectPipeClient(pipe))
+                    {
+                        SendPilEnvelope(attacker, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), MakeHello(aid, iid, bid)));
+                        var ch2 = PilMessageCodec.GetPayload<PilChallengePayload>(ReadPilEnvelopeOrNull(attacker));
+                        Check(ch2.ServerNonce != savedServerNonce, "New handshake issued a fresh different ServerNonce");
+                        SendPilEnvelope(attacker, replayAuth);
+                        IpcEnvelope resEnv = ReadPilEnvelopeOrNull(attacker, 4000);
+                        Check(resEnv != null && resEnv.MessageType == PilMessageTypes.PilAuthResult && !PilMessageCodec.GetPayload<PilAuthResultPayload>(resEnv).Success, "Replayed old ClientProof against fresh ServerNonce rejected");
+                    }
+                });
+            });
+
+            RunTest("10. Wrong direction messages from Bridge (PilGetCadStatus, PilPing, PilCancelOperation) rejected", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    // PreAuth wrong direction
+                    using (var pre = ConnectPipeClient(pipe))
+                    {
+                        SendPilEnvelope(pre, PilMessageCodec.Create(PilMessageTypes.PilGetCadStatus, Guid.NewGuid().ToString("N"), new PilGetCadStatusRequestPayload { OperationId = NewLowerGuid(), IncludeActiveDocument = true }));
+                        IpcEnvelope r = ReadPilEnvelopeOrNull(pre, 4000);
+                        Check(r == null || r.MessageType == PilMessageTypes.PilError, "PilGetCadStatus from Bridge before auth rejected (direction and PreAuth)");
+                    }
+
+                    // Ready wrong directions (PilGetCadStatus, PilPing, PilCancelOperation)
+                    string[] disallowed = { PilMessageTypes.PilGetCadStatus, PilMessageTypes.PilPing, PilMessageTypes.PilCancelOperation };
+                    foreach (string mt in disallowed)
+                    {
+                        using (var readyC = ConnectPipeClient(pipe))
+                        {
+                            PilChallengePayload ch;
+                            string rid;
+                            RunClientHandshakeToAuthResult(readyC, aid, iid, bid, null, out ch, out rid);
+                            DoClientRegistration(readyC, aid, iid, bid);
+                            if (mt == PilMessageTypes.PilGetCadStatus)
+                                SendPilEnvelope(readyC, PilMessageCodec.Create(mt, Guid.NewGuid().ToString("N"), new PilGetCadStatusRequestPayload { OperationId = NewLowerGuid(), IncludeActiveDocument = true }));
+                            else if (mt == PilMessageTypes.PilPing)
+                                SendPilEnvelope(readyC, PilMessageCodec.Create(mt, Guid.NewGuid().ToString("N"), new PilPingRequestPayload { Message = "from-bridge" }));
+                            else
+                                SendPilEnvelope(readyC, PilMessageCodec.Create(mt, Guid.NewGuid().ToString("N"), new PilCancelOperationPayload { OperationId = NewLowerGuid() }));
+
+                            IpcEnvelope r = ReadPilEnvelopeOrNull(readyC, 4000);
+                            Check(r == null || r.MessageType == PilMessageTypes.PilError, "Wrong direction " + mt + " from Bridge to Host rejected");
+                            Check(WaitUntil(() => GetSessionsSnapshot(sessions).All(s => s.IsTerminated), 3000), "Session closed on wrong direction " + mt);
+                        }
+                    }
+                });
+            });
+
+            RunTest("11, 12. EOF while awaiting message, disconnect mid-handshake and 1s PreAuth timeout recovery (V1 criterion 3)", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                var opts = DefaultTestSessionOptions();
+                opts.PreAuthTimeout = TimeSpan.FromSeconds(1); // 1-second test PreAuth timeout per V1 criterion 3
+
+                WithInProcessBridgeServer(registry, true, testConsent, opts, null, (pipe, sessions, server) =>
+                {
+                    // Clean EOF before sending anything
+                    using (var c1 = ConnectPipeClient(pipe)) { }
+                    // EOF mid-handshake after PilChallenge received
+                    using (var c2 = ConnectPipeClient(pipe))
+                    {
+                        SendPilEnvelope(c2, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), MakeHello(aid, iid, bid)));
+                        ReadPilEnvelopeOrNull(c2);
+                    }
+
+                    // PreAuth idle timeout (1s): client silent -> server closes within ~2.5s
+                    using (var silent = ConnectPipeClient(pipe))
+                    {
+                        long t0 = Stopwatch.GetTimestamp();
+                        IpcEnvelope r = ReadPilEnvelopeOrNull(silent, 4000);
+                        // Either read got PilError then EOF, or EOF directly; verify pipe closed by Host
+                        IpcEnvelope after = r != null ? ReadPilEnvelopeOrNull(silent, 2000) : null;
+                        double elapsedSec = (double)(Stopwatch.GetTimestamp() - t0) / Stopwatch.Frequency;
+                        Check(after == null, "Silent PreAuth client connection closed by Host within timeout");
+                        Check(elapsedSec < 4.0, "PreAuth timeout closed connection promptly (" + Math.Round(elapsedSec, 2) + " s)");
+                    }
+
+                    // Next fresh client connects and successfully completes handshake -> server recovered
+                    using (var next = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        IpcEnvelope a = RunClientHandshakeToAuthResult(next, aid, iid, bid, null, out ch, out rid);
+                        Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success, "After timeout and EOFs a new client still authenticates");
+                        IpcEnvelope rr = DoClientRegistration(next, aid, iid, bid);
+                        Check(PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr).Accepted, "New client reaches Ready after PreAuth timeout recovery");
+                    }
+                });
+            });
+
+            RunTest("13, 14. Pipe loss during active operation -> Interrupted, no retry, new operations blocked; Simulated AddIn Suspended", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    PilSessionCommandResult result;
+                    PilBridgeSession hostSession;
+                    int dispatchesBefore;
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        RunClientHandshakeToAuthResult(client, aid, iid, bid, null, out ch, out rid);
+                        DoClientRegistration(client, aid, iid, bid);
+                        hostSession = server.LastSession;
+                        Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Ready, 2000), "Session Ready before active operation");
+
+                        Task<PilSessionCommandResult> running = hostSession.GetCadStatusAsync(true, CancellationToken.None);
+                        // Client receives Host command on pipe (so command IS in-flight) and then abruptly closes pipe without responding
+                        IpcEnvelope sentCmd = ReadPilEnvelopeOrNull(client, 5000);
+                        Check(sentCmd != null && sentCmd.MessageType == PilMessageTypes.PilGetCadStatus, "Host dispatched diagnostic command to Bridge pipe");
+                        client.Close();
+
+                        Task finished = Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(6))).GetAwaiter().GetResult();
+                        Check(ReferenceEquals(finished, running), "In-flight operation completed locally after pipe loss (no hang)");
+                        result = running.GetAwaiter().GetResult();
+                        dispatchesBefore = hostSession.CommandDispatchCount;
+                    }
+
+                    Check(result != null && result.Status == PilOperationStatuses.Interrupted, "In-flight operation result Status == Interrupted on IPC loss");
+                    Check(hostSession.SessionState == PilConnectionStates.Disconnected && hostSession.IsTerminated, "Host session terminal Disconnected after IPC loss");
+                    Check(hostSession.InterruptedOperationCount >= 1, "Session interrupted count incremented");
+
+                    // Step 4 + retry rule: new command after IPC loss is rejected WITHOUT calling transport
+                    PilSessionCommandResult afterLoss = hostSession.GetCadStatusAsync(true, CancellationToken.None).GetAwaiter().GetResult();
+                    Check(afterLoss.Status == "Rejected" && hostSession.CommandDispatchCount == dispatchesBefore, "New operations after IPC loss rejected without transport send");
+
+                    // Simulated AddIn link-loss behavior per §7
+                    var simAddIn = new SimulatedAddInNode();
+                    simAddIn.OnSessionReady();
+                    simAddIn.BeginSimulatedOperation();
+                    Check(simAddIn.CanAcceptOperations && simAddIn.TryAcceptNewOperation() == "Accepted", "Simulated AddIn accepts work while Ready");
+                    simAddIn.OnHostIpcLost();
+                    Check(simAddIn.State == "Suspended" && !simAddIn.CanAcceptOperations, "Simulated AddIn enters Suspended and stops accepting operations on IPC loss");
+                    Check(simAddIn.TryAcceptNewOperation() == "Denied", "Simulated AddIn denies new operations after IPC loss");
+                    Check(simAddIn.SafeCancelAttempted && simAddIn.OutcomeUnknownPendingSync, "Simulated AddIn attempts safe cancel and leaves outcome unknown for later sync (no retry)");
+                });
+            });
+
+            RunTest("V1 criterion 5 + non-test mode: without UserApproved consent Ready forbidden even with Active registry and valid HMAC", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                var opts = DefaultTestSessionOptions();
+                opts.TestOnlyMode = false; // real mode semantics (no TestOnly bypass)
+
+                WithInProcessBridgeServer(registry, true, p => null, opts, null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        IpcEnvelope a = RunClientHandshakeToAuthResult(client, aid, iid, bid, null, out ch, out rid);
+                        Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success, "HMAC handshake itself succeeds with valid test secret store");
+                        IpcEnvelope rr = DoClientRegistration(client, aid, iid, bid);
+                        Check(rr != null && rr.MessageType == PilMessageTypes.AdapterRegistrationResult, "Registration denial returned as AdapterRegistrationResult");
+                        var regRes = PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr);
+                        Check(!regRes.Accepted && regRes.State == PilConnectionStates.Disconnected, "Non-test mode without UserApproved consent NEVER reaches Ready");
+                        Check(registry.WriteCallCount == 0, "No PilAdapters record created by registration/session");
+                    }
+                });
+
+                // Deny consent provider also blocks Ready even in TestOnly mode if provider returns false
+                WithInProcessBridgeServer(registry, true, p => new DenyConsentProvider(), DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        RunClientHandshakeToAuthResult(client, aid, iid, bid, null, out ch, out rid);
+                        IpcEnvelope rr = DoClientRegistration(client, aid, iid, bid);
+                        Check(!PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr).Accepted, "DenyConsentProvider blocks Ready even in test mode");
+                    }
+                });
+            });
+
+            RunTest("Capabilities outside Foundation allowlist and contract version mismatch rejected at registration", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var c1 = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        RunClientHandshakeToAuthResult(c1, aid, iid, bid, null, out ch, out rid);
+                        IpcEnvelope rr = DoClientRegistration(c1, aid, iid, bid, 1, new List<string> { "Feature.Build" });
+                        Check(!PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr).Accepted, "Unexpected capability tag rejected");
+                    }
+                    using (var c2 = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        RunClientHandshakeToAuthResult(c2, aid, iid, bid, null, out ch, out rid);
+                        IpcEnvelope rr = DoClientRegistration(c2, aid, iid, bid, 99, null);
+                        Check(!PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr).Accepted, "ContractVersion mismatch rejected");
+                    }
+                });
+            });
+
+            RunTest("Auxiliary client image-path barrier rejects mismatched process image", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                var serverOpts = new PilBridgeServerOptions { ExpectedClientImagePath = Path.Combine(Path.GetTempPath(), "definitely-not-this-client-image-xyz.exe") };
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), serverOpts, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        IpcEnvelope r = ReadPilEnvelopeOrNull(client, 3000);
+                        Check(r == null, "Pipe closed immediately for mismatched client image path");
+                    }
+                    Check(GetSessionsSnapshot(sessions).Count == 0, "No PilBridgeSession created for mismatched process image");
+                });
+            });
+
+            RunTest("18. Reconnect after disconnect uses fresh handshake/HostSessionId, no auto-retry of interrupted operations", () =>
+            {
+                var registry = new InMemoryAdapterRegistry();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid();
+                registry.SeedFixture(new PilAdapterRecord { AdapterId = aid, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+
+                WithInProcessBridgeServer(registry, true, testConsent, DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    string firstHostSessionId;
+                    using (var c1 = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        RunClientHandshakeToAuthResult(c1, aid, iid, bid, null, out ch, out rid);
+                        DoClientRegistration(c1, aid, iid, bid);
+                        var s1 = server.LastSession;
+                        WaitUntil(() => s1.SessionState == PilConnectionStates.Ready, 2000);
+                        firstHostSessionId = s1.HostSessionId;
+
+                        Task<PilSessionCommandResult> op1 = s1.GetCadStatusAsync(true, CancellationToken.None);
+                        ReadPilEnvelopeOrNull(c1, 5000); // command delivered, then abrupt close without response
+                        c1.Close();
+                        PilSessionCommandResult r1 = op1.GetAwaiter().GetResult();
+                        Check(r1.Status == PilOperationStatuses.Interrupted, "First session operation interrupted on disconnect");
+                    }
+
+                    // Reconnect with a NEW connection
+                    using (var c2 = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch2;
+                        string rid2;
+                        IpcEnvelope a2 = RunClientHandshakeToAuthResult(c2, aid, iid, bid, null, out ch2, out rid2);
+                        Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(a2).Success, "Reconnect handshake succeeds on fresh PreAuth -> Authenticated");
+                        IpcEnvelope rr2 = DoClientRegistration(c2, aid, iid, bid);
+                        var reg2 = PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr2);
+                        Check(reg2.Accepted && reg2.HostSessionId != firstHostSessionId, "New Ready session has fresh distinct HostSessionId");
+
+                        PilBridgeSession newHostSession = null;
+                        var snap = GetSessionsSnapshot(sessions);
+                        foreach (var s in snap) if (s.HostSessionId == reg2.HostSessionId) newHostSession = s;
+                        Check(newHostSession != null && newHostSession.CommandDispatchCount == 0, "Reconnected session sent ZERO automatic commands");
+
+                        // Verify no unsolicited frame arrives on c2 pipe (no auto-retry of interrupted operation)
+                        bool unsolicitedFrame = false;
+                        try { IpcEnvelope unsolicited = ReadPilEnvelopeOrNull(c2, 400); unsolicitedFrame = unsolicited != null; }
+                        catch (TimeoutException) { unsolicitedFrame = false; }
+                        Check(!unsolicitedFrame, "No automatic replay frame sent to reconnected Bridge");
+                        Check(newHostSession.CommandDispatchCount == 0, "CommandDispatchCount remains 0 on reconnect until explicit new command");
+
+                        // Explicit NEW command from Host works normally with a fresh OperationId and is answered once
+                        var newOp = newHostSession.GetCadStatusAsync(true, CancellationToken.None);
+                        AnswerOneCadStatusOrPingOnPipe(c2, PilOperationStatuses.Completed, 5000);
+                        var res = newOp.GetAwaiter().GetResult();
+                        Check(res.Status == PilOperationStatuses.Completed && newHostSession.CommandDispatchCount == 1, "Explicit new operation after reconnect runs once and completes");
+                    }
+                });
+            });
+        }
+
+        private static void TestG4SqliteTrustFailClosedGroup()
+        {
+            RunTest("15, 16, 17 with REAL SqliteAdapterRegistryRepository on isolated temp DBs: missing, Revoked and broken SQLite all forbid Ready", () =>
+            {
+                // 16. Adapter ABSENT from empty PilAdapters table in isolated temp DB -> Ready forbidden, table remains empty
+                using (var temp = new G3TempDb())
+                {
+                    var mgr = new SqliteConnectionManager(temp.DatabasePath);
+                    new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+                    var repo = new SqliteAdapterRegistryRepository(mgr);
+                    string aid = NewLowerGuid();
+
+                    WithInProcessBridgeServer(repo, true, name => new TestOnlyPairingConsentProvider(name), DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                    {
+                        using (var client = ConnectPipeClient(pipe))
+                        {
+                            PilChallengePayload ch;
+                            string rid;
+                            IpcEnvelope a = RunClientHandshakeToAuthResult(client, aid, NewLowerGuid(), NewLowerGuid(), null, out ch, out rid);
+                            Check(a != null && a.MessageType == PilMessageTypes.PilAuthResult && !PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success,
+                                "Adapter absent -> handshake auth rejected before Authenticated/Ready (Fail-Closed)");
+                            Check(ReadPilEnvelopeOrNull(client, 3000) == null, "Bridge pipe closed for unregistered adapter");
+                        }
+                    });
+
+                    using (var conn = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        conn.Open();
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM PilAdapters;") == 0, "Session never created an adapter registration row in SQLite");
+                    }
+                }
+
+                // 17. Adapter REVOKED in real PilAdapters table -> Ready forbidden AND Revoked never restored to Active
+                using (var temp = new G3TempDb())
+                {
+                    var mgr = new SqliteConnectionManager(temp.DatabasePath);
+                    new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+                    var repo = new SqliteAdapterRegistryRepository(mgr);
+                    string aid = NewLowerGuid();
+                    repo.SaveAdapterAsync(new PilAdapterRecord
+                    {
+                        AdapterId = aid, AdapterKind = "solidworks", Status = PilAdapterStatuses.Revoked,
+                        CreatedUtc = "2026-12-28T10:00:00.0000000Z", UpdatedUtc = "2026-12-28T10:05:00.0000000Z"
+                    }, TestTimeoutToken()).GetAwaiter().GetResult();
+                    SqliteConnection.ClearAllPools();
+
+                    WithInProcessBridgeServer(repo, true, name => new TestOnlyPairingConsentProvider(name), DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                    {
+                        using (var client = ConnectPipeClient(pipe))
+                        {
+                            PilChallengePayload ch;
+                            string rid;
+                            IpcEnvelope a = RunClientHandshakeToAuthResult(client, aid, NewLowerGuid(), NewLowerGuid(), null, out ch, out rid);
+                            Check(a != null && a.MessageType == PilMessageTypes.PilAuthResult && !PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success,
+                                "Revoked adapter rejected at handshake -> never Ready");
+                        }
+                    });
+
+                    var after = repo.GetAdapterAsync(aid, TestTimeoutToken()).GetAwaiter().GetResult();
+                    Check(after != null && after.Status == PilAdapterStatuses.Revoked, "Revoked status NOT restored to Active by session/Upsert");
+                }
+
+                // 15. SQLite UNAVAILABLE / corrupted temp DB file -> Ready forbidden with StorageUnavailable (no in-memory fallback)
+                using (var temp = new G3TempDb())
+                {
+                    var mgr = new SqliteConnectionManager(temp.DatabasePath);
+                    new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+                    var repo = new SqliteAdapterRegistryRepository(mgr);
+                    string aid = NewLowerGuid();
+                    repo.SaveAdapterAsync(new PilAdapterRecord
+                    {
+                        AdapterId = aid, AdapterKind = "solidworks", Status = PilAdapterStatuses.Active,
+                        CreatedUtc = "2026-12-28T10:00:00.0000000Z", UpdatedUtc = "2026-12-28T10:00:00.0000000Z"
+                    }, TestTimeoutToken()).GetAwaiter().GetResult();
+                    SqliteConnection.ClearAllPools();
+
+                    // Corrupt the TEMP DB file header so SQLite fails with "file is not a database" on read
+                    var junk = new byte[512];
+                    for (int i = 0; i < junk.Length; i++) junk[i] = 0x41;
+                    System.Text.Encoding.ASCII.GetBytes("NOTSQLITE-CORRUPT-HEADER-").CopyTo(junk, 0);
+                    File.WriteAllBytes(temp.DatabasePath, junk);
+
+                    WithInProcessBridgeServer(repo, true, name => new TestOnlyPairingConsentProvider(name), DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                    {
+                        using (var client = ConnectPipeClient(pipe))
+                        {
+                            PilChallengePayload ch;
+                            string rid;
+                            IpcEnvelope a = RunClientHandshakeToAuthResult(client, aid, NewLowerGuid(), NewLowerGuid(), null, out ch, out rid);
+                            Check(a != null && a.MessageType == PilMessageTypes.PilAuthResult, "Broken SQLite answered with controlled PilAuthResult, not crash");
+                            var ar = PilMessageCodec.GetPayload<PilAuthResultPayload>(a);
+                            Check(!ar.Success && ar.ErrorCode == PilErrorCodes.StorageUnavailable,
+                                "SQLite unavailable -> StorageUnavailable (Fail-Closed, no temporary memory permissions), got " + ar.ErrorCode);
+                            Check(ReadPilEnvelopeOrNull(client, 3000) == null, "Pipe closed after StorageUnavailable");
+                        }
+                    });
+                }
+
+                // In-memory registry storage failure also Fail-Closed (never falls back to previously seen Active status)
+                var simReg = new InMemoryAdapterRegistry();
+                string activeThenLost = NewLowerGuid();
+                simReg.SeedFixture(new PilAdapterRecord { AdapterId = activeThenLost, AdapterKind = "solidworks", Status = "Active", CreatedUtc = "t", UpdatedUtc = "t" });
+                // Verify Get fails when SimulateStorageFailure = true and policy path surfaces StorageUnavailable on command after Ready
+                WithInProcessBridgeServer(simReg, true, name => new TestOnlyPairingConsentProvider(name), DefaultTestSessionOptions(), null, (pipe, sessions, server) =>
+                {
+                    using (var client = ConnectPipeClient(pipe))
+                    {
+                        PilChallengePayload ch;
+                        string rid;
+                        RunClientHandshakeToAuthResult(client, activeThenLost, NewLowerGuid(), NewLowerGuid(), null, out ch, out rid);
+                        DoClientRegistration(client, activeThenLost, sessions[0].AdapterInstanceId, sessions[0].BridgeInstanceId);
+                        var hostSession = server.LastSession;
+                        Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Ready, 2000), "Reached Ready while fixture Active");
+
+                        simReg.SimulateStorageFailure = true; // storage becomes unavailable mid-session
+                        var r = hostSession.GetCadStatusAsync(true, CancellationToken.None).GetAwaiter().GetResult();
+                        Check(r.Status == "Failed" && r.ErrorCode == PilErrorCodes.StorageUnavailable && hostSession.CommandDispatchCount == 0,
+                            "Mid-session SQLite/storage failure blocks new command with StorageUnavailable and ZERO transport sends");
+                    }
+                });
+            });
+        }
+
+        // ======================== Child ApplicationHost process tests (V1 criteria 1, 4, 6 and prompt §9) ========================
+
+        private static string LocateHostExe()
+        {
+            string dir = Path.GetDirectoryName(typeof(SchemaMigrator).Assembly.Location);
+            string besideDll = Path.Combine(dir, "SolidPilot.ApplicationHost.exe");
+            if (File.Exists(besideDll)) return Path.GetFullPath(besideDll);
+
+            string fallback = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+                "..", "..", "..", "..", "..", "..", "..",
+                "src", "SolidPilot.ApplicationHost", "bin", "Release", "net10.0", "SolidPilot.ApplicationHost.exe"));
+            if (File.Exists(fallback)) return fallback;
+            throw new InvalidOperationException("Cannot locate built SolidPilot.ApplicationHost.exe for child process test.");
+        }
+
+        private static Process StartIsolatedChildHost(string uiPipe, string bridgePipe, string addinPipe, string tempDbPath, string bridgeExePath, string markerPath)
+        {
+            string hostExe = LocateHostExe();
+            string args = "--pipe \"" + uiPipe + "\" --bridge-pipe \"" + bridgePipe + "\" --addin-pipe \"" + addinPipe + "\"";
+            if (!string.IsNullOrWhiteSpace(bridgeExePath))
+                args += " --bridge-exe \"" + bridgeExePath + "\"";
+
+            var psi = new ProcessStartInfo(hostExe, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = false,
+                RedirectStandardError = false
+            };
+            psi.Environment["SOLIDPILOT_DB_PATH"] = tempDbPath; // child-only override to fresh temp DB, never user DB
+            if (!string.IsNullOrWhiteSpace(markerPath))
+                psi.Environment["PIL_G4_BRIDGE_MARKER"] = markerPath;
+
+            return Process.Start(psi);
+        }
+
+        private static NamedPipeClientStream ConnectUiPipeWithRetry(string pipeName, int timeoutSec = 25)
+        {
+            DateTime deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
+            Exception lastErr = null;
+            while (DateTime.UtcNow < deadline)
+            {
+                var c = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                try
+                {
+                    using (var cts = new CancellationTokenSource(500))
+                    {
+                        c.ConnectAsync(cts.Token).GetAwaiter().GetResult();
+                    }
+                    return c;
+                }
+                catch (Exception ex) when (ex is TimeoutException || ex is IOException || ex is OperationCanceledException)
+                {
+                    lastErr = ex;
+                    try { c.Dispose(); } catch { }
+                    Task.Delay(200).GetAwaiter().GetResult();
+                }
+            }
+            throw new TimeoutException("Could not connect to isolated child Host UI pipe in time: " + (lastErr != null ? lastErr.Message : ""));
+        }
+
+        private static PingResponsePayload UiPing(NamedPipeClientStream uiPipe, string message)
+        {
+            string reqId = Guid.NewGuid().ToString("N");
+            byte[] bytes = IpcMessageCodec.Encode(IpcMessageCodec.Create(IpcMessageTypes.PingRequest, reqId, new PingRequestPayload { Message = message }));
+            using (var cts = new CancellationTokenSource(8000))
+                IpcFraming.WriteFrameAsync(uiPipe, bytes, cts.Token).GetAwaiter().GetResult();
+
+            using (var cts = new CancellationTokenSource(8000))
+            {
+                byte[] respBytes = IpcFraming.ReadFrameAsync(uiPipe, cts.Token).GetAwaiter().GetResult();
+                var env = IpcMessageCodec.DecodeEnvelope(respBytes);
+                return IpcMessageCodec.GetPayload<PingResponsePayload>(env);
+            }
+        }
+
+        private static HostShutdownResponsePayload UiShutdown(NamedPipeClientStream uiPipe)
+        {
+            string reqId = Guid.NewGuid().ToString("N");
+            byte[] bytes = IpcMessageCodec.Encode(IpcMessageCodec.Create(IpcMessageTypes.HostShutdownRequest, reqId, new HostShutdownRequestPayload { Reason = "g4-isolated-test" }));
+            using (var cts = new CancellationTokenSource(8000))
+                IpcFraming.WriteFrameAsync(uiPipe, bytes, cts.Token).GetAwaiter().GetResult();
+
+            using (var cts = new CancellationTokenSource(10000))
+            {
+                byte[] respBytes = IpcFraming.ReadFrameAsync(uiPipe, cts.Token).GetAwaiter().GetResult();
+                var env = IpcMessageCodec.DecodeEnvelope(respBytes);
+                return IpcMessageCodec.GetPayload<HostShutdownResponsePayload>(env);
+            }
+        }
+
+        private static void SeedAdapterInTempDb(string dbPath, string adapterId, string status)
+        {
+            var mgr = new SqliteConnectionManager(dbPath);
+            new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+            var repo = new SqliteAdapterRegistryRepository(mgr);
+            repo.SaveAdapterAsync(new PilAdapterRecord
+            {
+                AdapterId = adapterId,
+                AdapterKind = "solidworks",
+                Status = status,
+                CreatedUtc = "2026-12-28T12:00:00.0000000Z",
+                UpdatedUtc = "2026-12-28T12:00:00.0000000Z"
+            }, TestTimeoutToken()).GetAwaiter().GetResult();
+            SqliteConnection.ClearAllPools();
+        }
+
+        private static void TestG4ChildHostProcessGroup()
+        {
+            RunTest("Child Host without --bridge-exe: isolated UI pipe Ping, Bridge pipe Ready, UI-pipe independence, UI shutdown code 0", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    string aid = NewLowerGuid();
+                    SeedAdapterInTempDb(temp.DatabasePath, aid, PilAdapterStatuses.Active); // fixture row only in temp DB
+                    SqliteConnection.ClearAllPools();
+
+                    string uiPipe = "SolidPilot.Test.UI." + Guid.NewGuid().ToString("N");
+                    string bridgePipe = "SolidPilot.Test.Bridge." + Guid.NewGuid().ToString("N");
+                    string addinPipe = "SolidPilot.Test.AddIn." + Guid.NewGuid().ToString("N");
+                    string marker = Path.Combine(temp.DirectoryPath, "bridge-should-not-exist.pid");
+                    string envBefore = Environment.GetEnvironmentVariable("SOLIDPILOT_DB_PATH");
+
+                    Process host = null;
+                    try
+                    {
+                        host = StartIsolatedChildHost(uiPipe, bridgePipe, addinPipe, temp.DatabasePath, null, marker);
+
+                        using (var ui = ConnectUiPipeWithRetry(uiPipe, 25))
+                        {
+                            Check(UiPing(ui, "g4-ui-ping-before").Echo == "g4-ui-ping-before", "UI pipe Ping works on isolated temp-DB Host");
+
+                            // Scripted Bridge client acts as Bridge pipe client (per V1 line 995)
+                            using (var bridge = ConnectPipeClient(bridgePipe, 10000))
+                            {
+                                string iid = NewLowerGuid(), bid = NewLowerGuid();
+                                PilChallengePayload ch;
+                                string rid;
+                                IpcEnvelope a = RunClientHandshakeToAuthResult(bridge, aid, iid, bid, null, out ch, out rid);
+                                Check(a != null && a.MessageType == PilMessageTypes.PilAuthResult && PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success, "Child Host test handshake Authenticated over Named Pipe");
+                                IpcEnvelope rr = DoClientRegistration(bridge, aid, iid, bid);
+                                Check(rr != null && PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(rr).Accepted, "Child Host Bridge session reached Ready (temp SQLite Active)");
+
+                                // V1 criterion 1: while Bridge session is active in Ready, UI pipe still answers Ping
+                                Check(UiPing(ui, "g4-ui-concurrent-with-bridge").Echo == "g4-ui-concurrent-with-bridge", "UI pipe Ping works concurrently with active Ready Bridge session");
+
+                                // AC-01 FIRST (while Bridge pipe is still healthy): close and reconnect UI pipe,
+                                // prove Host and Bridge session survive; then negative HostShutdownRequest on Bridge pipe.
+                                ui.Close();
+                                using (var ui2 = ConnectUiPipeWithRetry(uiPipe, 10))
+                                {
+                                    Check(UiPing(ui2, "g4-ui-reconnected").Echo == "g4-ui-reconnected", "UI pipe reconnects while Bridge session alive");
+
+                                    SendPilEnvelope(bridge, PilMessageCodec.Create(PilMessageTypes.AdapterConnectionState, Guid.NewGuid().ToString("N"),
+                                        new AdapterConnectionStatePayload
+                                        {
+                                            AdapterId = aid,
+                                            AdapterInstanceId = iid,
+                                            HostLinkState = PilConnectionStates.Ready,
+                                            AddInLinkState = PilConnectionStates.Ready,
+                                            OverallState = PilConnectionStates.Ready,
+                                            TimestampUtc = DateTime.UtcNow.ToString("O")
+                                        }));
+                                    bool bridgeClosedEarly = false;
+                                    try { IpcEnvelope probe = ReadPilEnvelopeOrNull(bridge, 400); bridgeClosedEarly = probe == null; }
+                                    catch (TimeoutException) { bridgeClosedEarly = false; } // no unsolicited close = link alive
+                                    Check(!bridgeClosedEarly && !host.HasExited, "Bridge session remains connected after UI pipe disconnect/reconnect (AC-01 independence)");
+
+                                    // Negative (at the end, since this is expected to close THIS Bridge session):
+                                    // UI HostShutdownRequest on Bridge pipe -> rejected, Host keeps running and UI pipe stays alive.
+                                    var fakeShutdown = new IpcEnvelope
+                                    {
+                                        ProtocolVersion = PilProtocol.ProtocolVersion,
+                                        MessageId = NewLowerGuid(),
+                                        MessageType = IpcMessageTypes.HostShutdownRequest,
+                                        RequestId = NewLowerGuid(),
+                                        Payload = "{}"
+                                    };
+                                    SendPilEnvelope(bridge, fakeShutdown);
+                                    IpcEnvelope err = ReadPilEnvelopeOrNull(bridge, 4000);
+                                    Check(err == null || err.MessageType == PilMessageTypes.PilError, "HostShutdownRequest on Bridge pipe rejected with PilError or close");
+                                    Check(!host.HasExited, "Host process did NOT shut down from HostShutdownRequest on Bridge pipe");
+                                    Check(UiPing(ui2, "g4-ui-still-alive").Echo == "g4-ui-still-alive", "UI pipe continues responding after HostShutdownRequest on Bridge pipe");
+
+                                    // Clean shutdown via UI pipe HostShutdownRequest on ui2 -> response + Host exit 0
+                                    var sh = UiShutdown(ui2);
+                                    Check(sh.Accepted == true, "UI HostShutdownResponse Accepted=true");
+                                }
+                            }
+                        }
+
+                        bool hostExited = host.WaitForExit(10000);
+                        Check(hostExited && host.ExitCode == 0, "Child Host exited cleanly with exit code 0 within 10s after UI shutdown (actual exit: " + (host.HasExited ? host.ExitCode.ToString() : "still running") + ")");
+                        Check(!File.Exists(marker), "Without --bridge-exe NO child Bridge process was started (V1 criterion 4)");
+                    }
+                    finally
+                    {
+                        KillProcessQuietly(host);
+                        Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", envBefore);
+                        SqliteConnection.ClearAllPools();
+                    }
+                }
+            });
+
+            RunTest("Child Host WITH --bridge-exe: L-Bridge-A starts exactly one child PID and stops it cleanly on shutdown (5-10s)", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    SqliteConnection.ClearAllPools();
+                    string uiPipe = "SolidPilot.Test.UI." + Guid.NewGuid().ToString("N");
+                    string bridgePipe = "SolidPilot.Test.Bridge." + Guid.NewGuid().ToString("N");
+                    string addinPipe = "SolidPilot.Test.AddIn." + Guid.NewGuid().ToString("N");
+                    string marker = Path.Combine(temp.DirectoryPath, "bridge-child.pid");
+                    string runnerExe = Process.GetCurrentProcess().MainModule.FileName;
+                    string envBefore = Environment.GetEnvironmentVariable("SOLIDPILOT_DB_PATH");
+
+                    Process host = null;
+                    int bridgeChildPid = 0;
+                    try
+                    {
+                        host = StartIsolatedChildHost(uiPipe, bridgePipe, addinPipe, temp.DatabasePath, runnerExe, marker);
+
+                        bool markerAppeared = WaitUntil(() => File.Exists(marker), 20000);
+                        Check(markerAppeared, "Child Bridge process started by Host and wrote its PID marker");
+                        if (markerAppeared)
+                        {
+                            bridgeChildPid = int.Parse(File.ReadAllText(marker).Trim());
+                            Check(bridgeChildPid > 0 && bridgeChildPid != host.Id && bridgeChildPid != Process.GetCurrentProcess().Id, "Distinct child Bridge PID owned by Host (PID=" + bridgeChildPid + ")");
+                            Check(!TryGetProcessExited(bridgeChildPid), "Child Bridge process is running before shutdown");
+                        }
+
+                        // Without connecting script client, send UI HostShutdownRequest and verify both processes terminate within 5-10s
+                        using (var ui = ConnectUiPipeWithRetry(uiPipe, 20))
+                        {
+                            Check(UiPing(ui, "l-bridge-a-ready").Echo == "l-bridge-a-ready", "UI pipe works with child Bridge running");
+                            long t0 = Stopwatch.GetTimestamp();
+                            var sh = UiShutdown(ui);
+                            Check(sh.Accepted, "Shutdown accepted");
+
+                            bool hostExited = host.WaitForExit(10000);
+                            double hostSec = (double)(Stopwatch.GetTimestamp() - t0) / Stopwatch.Frequency;
+                            Check(hostExited && host.ExitCode == 0, "Host exited with code 0 after stopping Bridge (" + Math.Round(hostSec, 2) + " s)");
+
+                            bool bridgeExited = true;
+                            if (bridgeChildPid > 0)
+                                bridgeExited = WaitUntil(() => TryGetProcessExited(bridgeChildPid), 8000);
+                            Check(bridgeExited, "Child Bridge process terminated on Host shutdown and did NOT outlive Host");
+                        }
+                    }
+                    finally
+                    {
+                        KillProcessQuietly(host);
+                        // If Bridge stub ever outlived due to a failed assertion, terminate ONLY the recorded test-spawned stub PID.
+                        if (bridgeChildPid > 0 && !TryGetProcessExited(bridgeChildPid))
+                        {
+                            try
+                            {
+                                using (var bp = Process.GetProcessById(bridgeChildPid))
+                                {
+                                    if (!bp.HasExited && bp.ProcessName.IndexOf("Pil.G1.Contracts.Tests", StringComparison.OrdinalIgnoreCase) >= 0)
+                                        bp.Kill();
+                                }
+                            }
+                            catch { }
+                        }
+                        Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", envBefore);
+                        SqliteConnection.ClearAllPools();
+                    }
+                }
+            });
+
+            RunTest("Non-test Bridge pipe name never activates TestOnly secret store in child Host (security boundary)", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    string aid = NewLowerGuid();
+                    SeedAdapterInTempDb(temp.DatabasePath, aid, PilAdapterStatuses.Active);
+                    SqliteConnection.ClearAllPools();
+
+                    string uiPipe = "SolidPilot.Test.UI." + Guid.NewGuid().ToString("N");
+                    string bridgePipe = "SolidPilot.NonTest.G4." + Guid.NewGuid().ToString("N"); // NOT SolidPilot.Test.* prefix
+                    string addinPipe = "SolidPilot.Test.AddIn." + Guid.NewGuid().ToString("N");
+                    string envBefore = Environment.GetEnvironmentVariable("SOLIDPILOT_DB_PATH");
+
+                    Process host = null;
+                    try
+                    {
+                        host = StartIsolatedChildHost(uiPipe, bridgePipe, addinPipe, temp.DatabasePath, null, null);
+                        using (var ui = ConnectUiPipeWithRetry(uiPipe, 20))
+                        using (var b = ConnectPipeClient(bridgePipe, 10000))
+                        {
+                            // Attempt to use the public test fixture formula on a non-test pipe name -> server has NO test secret store!
+                            PilHelloPayload hello = MakeHello(aid, NewLowerGuid(), NewLowerGuid());
+                            SendPilEnvelope(b, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), hello));
+                            IpcEnvelope chEnv = ReadPilEnvelopeOrNull(b, 5000);
+                            Check(chEnv == null || chEnv.MessageType == PilMessageTypes.PilChallenge, "Non-test pipe answered with challenge (or rejected)");
+                            if (chEnv != null && chEnv.MessageType == PilMessageTypes.PilChallenge)
+                            {
+                                var ch = PilMessageCodec.GetPayload<PilChallengePayload>(chEnv);
+                                string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, hello.AdapterInstanceId, hello.BridgeInstanceId, hello.ClientNonce, ch.ServerNonce);
+                                SendPilEnvelope(b, PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"), new PilAuthResponsePayload { AdapterInstanceId = hello.AdapterInstanceId, ClientProof = proof }));
+                                IpcEnvelope r = ReadPilEnvelopeOrNull(b, 5000);
+                                Check(r != null && r.MessageType == PilMessageTypes.PilAuthResult && !PilMessageCodec.GetPayload<PilAuthResultPayload>(r).Success,
+                                    "Test fixture HMAC key NEVER accepted on non-test pipe name -> AuthFailed");
+                            }
+
+                            var sh = UiShutdown(ui);
+                            Check(sh.Accepted && host.WaitForExit(10000) && host.ExitCode == 0, "Non-test pipe Host still shuts down cleanly with code 0");
+                        }
+                    }
+                    finally
+                    {
+                        KillProcessQuietly(host);
+                        Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", envBefore);
+                        SqliteConnection.ClearAllPools();
+                    }
                 }
             });
         }

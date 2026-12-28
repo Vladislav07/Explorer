@@ -1,30 +1,52 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.ApplicationHost.Context;
 using SolidPilot.ApplicationHost.Diagnostics;
+using SolidPilot.ApplicationHost.Integration;
 using SolidPilot.ApplicationHost.Ipc;
 using SolidPilot.ApplicationHost.Persistence;
+using SolidPilot.ApplicationHost.Security;
 using SolidPilot.Contracts.Ipc;
+using SolidPilot.Contracts.Pil;
+using SolidPilot.Core.Integration;
 
 namespace SolidPilot.ApplicationHost
 {
     internal static class Program
     {
-        private static int Main(string[] args)
+        private static async Task<int> Main(string[] args)
         {
             Console.OutputEncoding = new UTF8Encoding(false);
 
             string pipeName = IpcDefaults.PipeName;
-            for (int i = 0; i < args.Length - 1; i++)
+            string bridgePipeName = PilProtocol.HostBridgePipeName;
+            string addinPipeName = PilProtocol.SwAddInPipeName;
+            string bridgeExePath = null;
+            for (int i = 0; i < args.Length; i++)
             {
+                if (i + 1 >= args.Length) break;
                 if (string.Equals(args[i], "--pipe", StringComparison.OrdinalIgnoreCase))
                 {
                     pipeName = args[i + 1];
+                }
+                else if (string.Equals(args[i], "--bridge-pipe", StringComparison.OrdinalIgnoreCase))
+                {
+                    bridgePipeName = args[i + 1];
+                }
+                else if (string.Equals(args[i], "--addin-pipe", StringComparison.OrdinalIgnoreCase))
+                {
+                    addinPipeName = args[i + 1];
+                }
+                else if (string.Equals(args[i], "--bridge-exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    bridgeExePath = args[i + 1];
                 }
             }
 
@@ -51,12 +73,13 @@ namespace SolidPilot.ApplicationHost
             {
                 var kimiProvider = new KimiProvider(httpClient, options);
                 ConversationPersistenceService persistenceService = null;
+                SqliteConnectionManager connManager = null;
 
                 try
                 {
                     SQLitePCL.Batteries_V2.Init();
                     string dbPath = DatabasePaths.ResolveDatabasePath();
-                    var connManager = new SqliteConnectionManager(dbPath);
+                    connManager = new SqliteConnectionManager(dbPath);
                     var convRepo = new SqliteConversationRepository(connManager);
                     var msgRepo = new SqliteMessageRepository(connManager, convRepo);
                     var initializer = new DatabaseInitializer(connManager, new SchemaMigrator());
@@ -87,9 +110,52 @@ namespace SolidPilot.ApplicationHost
 
                 try
                 {
-                    server.RunAsync(shutdownCts.Token).GetAwaiter().GetResult();
-                    Console.WriteLine("[Host] Stopped cleanly.");
-                    return 0;
+                    // G-4 Foundation V1: dedicated PIL Host<->Bridge pipe beside unchanged UI IpcServer.
+                    // TestOnly handshake/consent is hard-gated to SolidPilot.Test.* pipe names; production pipe names
+                    // get no test secret store and no consent provider (Default Deny, never auto-Ready, never writes trust).
+                    bool testBridgeMode = bridgePipeName.StartsWith("SolidPilot.Test.", StringComparison.Ordinal);
+                    IAdapterSecretStore bridgeSecretStore = testBridgeMode ? new PilTestFixtureSecretStore() : null;
+                    IPairingConsentProvider bridgeConsent = testBridgeMode ? new TestOnlyPairingConsentProvider(bridgePipeName) : null;
+                    var adapterRegistry = connManager != null ? new SqliteAdapterRegistryRepository(connManager) : null;
+                    var bridgeRules = new List<PilPermissionRule>
+                    {
+                        new PilPermissionRule { Command = "Diagnostic.Ping", Effect = "Allow", Scope = PilPermissionScopes.Session },
+                        new PilPermissionRule { Command = "Diagnostic.GetCadStatus", Effect = "Allow", Scope = PilPermissionScopes.ActiveDocument }
+                    };
+                    var bridgeServerOptions = new PilBridgeServerOptions
+                    {
+                        ExpectedClientImagePath = (!string.IsNullOrWhiteSpace(bridgeExePath) && System.IO.File.Exists(bridgeExePath)) ? bridgeExePath : null
+                    };
+                    var handshakeService = new PilHandshakeService(bridgeSecretStore);
+                    var bridgeServer = new PilBridgeServer(bridgePipeName, (stream, token) => new PilBridgeSession(
+                        stream,
+                        bridgePipeName,
+                        handshakeService,
+                        adapterRegistry,
+                        bridgeConsent,
+                        new PilBridgeSessionOptions
+                        {
+                            TestOnlyMode = testBridgeMode,
+                            PermissionRules = new List<PilPermissionRule>(bridgeRules)
+                        }), bridgeServerOptions);
+                    var bridgeProcessController = new BridgeProcessController(bridgeExePath, bridgePipeName, addinPipeName);
+                    CancellationTokenSource bridgeCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token);
+                    Task bridgeTask = RunBridgeIntegrationSafelyAsync(bridgeServer, bridgeProcessController, bridgeCts.Token);
+
+                    try
+                    {
+                        await server.RunAsync(shutdownCts.Token).ConfigureAwait(false);
+                        Console.WriteLine("[Host] Stopped cleanly.");
+                        return 0;
+                    }
+                    finally
+                    {
+                        try { bridgeCts.Cancel(); } catch { }
+                        try { await bridgeProcessController.StopAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                        try { await Task.WhenAny(bridgeTask, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false); } catch { }
+                        bridgeCts.Dispose();
+                        bridgeProcessController.Dispose();
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -102,6 +168,33 @@ namespace SolidPilot.ApplicationHost
                     Console.Error.WriteLine("[Host] Fatal startup/runtime error: " + ex.Message);
                     return 1;
                 }
+            }
+        }
+        private static async Task RunBridgeIntegrationSafelyAsync(
+            PilBridgeServer bridgeServer,
+            BridgeProcessController bridgeProcess,
+            CancellationToken bridgeToken)
+        {
+            // Own error boundary: a failure of the Bridge server must NEVER fault Main or stop UI IpcServer chat (plan F.1 line 643).
+            try
+            {
+                bridgeProcess.Start();
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[Host] Bridge process start failed (" + ex.GetType().Name + ") — Bridge disabled for this run.");
+            }
+
+            try
+            {
+                await bridgeServer.RunAsync(bridgeToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (bridgeToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[Host] Bridge server stopped on error (" + ex.GetType().Name + ") — UI chat continues.");
             }
         }
     }
