@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -10,6 +11,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Contracts.Pil;
+using SolidPilot.Core.Integration;
+using CoreOperationStatuses = SolidPilot.Core.Integration.PilOperationStatuses;
+using PilOperationStatuses = SolidPilot.Contracts.Pil.PilOperationStatuses;
 
 namespace Pil.G1.Contracts.Tests
 {
@@ -39,6 +43,9 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("8. Framing IpcFraming in-memory cases (partial, EOF, oversize, version, payload mismatch)", TestFramingCases);
             RunGroup("9. Review remarks: required fields, canonical GUIDs, optional Capabilities", TestReviewRemarksGroup);
             RunGroup("10. Nonce/proof optional at G-1 per plan line 909", TestOptionalNonceProofGroup);
+            RunGroup("11. G-2 Command classifier closed allowlist and conservative behavior", TestG2ClassifierGroup);
+            RunGroup("12. G-2 Permission policy Default Deny, Deny Overrides, scope and signatures", TestG2PermissionPolicyGroup);
+            RunGroup("13. G-2 Session operation rules, minimal models and Core dependency isolation", TestG2SessionRulesAndModelsGroup);
 
             Console.WriteLine("=====================================================");
             Console.WriteLine(string.Format("SUMMARY: Passed = {0}, Failed = {1}, Total = {2}", _passedCount, _failedCount, _passedCount + _failedCount));
@@ -1463,6 +1470,414 @@ namespace Pil.G1.Contracts.Tests
                 var badVer = RawEnvelope(PilMessageTypes.PilChallenge, "{\"AdapterInstanceId\":\"" + NewLowerGuid() + "\"}");
                 badVer.ProtocolVersion = PilProtocol.ProtocolVersion + 99;
                 AssertThrowsCode(PilErrorCodes.UnsupportedProtocolVersion, () => PilMessageCodec.GetPayload<PilChallengePayload>(badVer), "Envelope ProtocolVersion check still applies");
+            });
+        }
+
+        private static PilAdapterRecord ActiveAdapter()
+        {
+            return new PilAdapterRecord
+            {
+                AdapterId = NewLowerGuid(),
+                AdapterKind = "solidworks",
+                Status = PilAdapterStatuses.Active,
+                CreatedUtc = "2026-12-28T12:00:00.0000000Z",
+                UpdatedUtc = "2026-12-28T12:00:00.0000000Z"
+            };
+        }
+
+        private static PilPermissionRule Rule(string command, string effect, string scope)
+        {
+            return new PilPermissionRule { Command = command, Effect = effect, Scope = scope };
+        }
+
+        private static void TestG2ClassifierGroup()
+        {
+            RunTest("Production allowlist classifies exactly the two diagnostic commands as Read-only", () =>
+            {
+                var classifier = new PilCommandClassifier();
+                Check(classifier.Classify("Diagnostic.Ping") == PilCommandClassifications.ReadOnly, "Diagnostic.Ping -> Read-only");
+                Check(classifier.Classify("Diagnostic.GetCadStatus") == PilCommandClassifications.ReadOnly, "Diagnostic.GetCadStatus -> Read-only");
+                Check(PilCommandClassifications.ReadOnly == "Read-only" && PilCommandClassifications.Mutating == "Mutating" && PilCommandClassifications.Unknown == "Unknown", "Classification literals exact");
+                Check(PilCommandClassifier.DiagnosticPingCommand == "Diagnostic.Ping" && PilCommandClassifier.DiagnosticGetCadStatusCommand == "Diagnostic.GetCadStatus", "Command name constants exact");
+            });
+
+            RunTest("Unknown, null, empty, whitespace, case-changed and padded names are Unknown (never Read-only)", () =>
+            {
+                var classifier = new PilCommandClassifier();
+                string[] invalidNames =
+                {
+                    null, "", "   ", "\t", "\n",
+                    "Unknown.Command", "Diagnostic.PingExtra", "PilPing", "PilGetCadStatus", "Ping",
+                    "diagnostic.ping", "Diagnostic.ping", "DIAGNOSTIC.PING", "Diagnostic.Getcadstatus",
+                    "Diagnostic.Ping ", " Diagnostic.Ping", "Diagnostic.GetCadStatus\t", " Diagnostic.GetCadStatus "
+                };
+                foreach (string name in invalidNames)
+                {
+                    Check(classifier.Classify(name) == PilCommandClassifications.Unknown, "Non-allowlisted name '" + (name ?? "<null>") + "' -> Unknown");
+                }
+            });
+
+            RunTest("Mutating classification reachable only via test-supplied table, never from external flag", () =>
+            {
+                var testTable = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    { "Diagnostic.Ping", PilCommandClassifications.ReadOnly },
+                    { "Test.MutatePart", PilCommandClassifications.Mutating }
+                };
+                var testClassifier = new PilCommandClassifier(testTable);
+                Check(testClassifier.Classify("Test.MutatePart") == PilCommandClassifications.Mutating, "Test Mutating entry classified Mutating");
+                Check(testClassifier.Classify("Diagnostic.Ping") == PilCommandClassifications.ReadOnly, "ReadOnly entry in test table works");
+
+                // Production classifier must NOT know the test Mutating command or accept an isMutating flag.
+                var prodClassifier = new PilCommandClassifier();
+                Check(prodClassifier.Classify("Test.MutatePart") == PilCommandClassifications.Unknown, "Test Mutating command is NOT in production allowlist");
+
+                // Mutating a dictionary copy after construction does not mutate classifier.
+                testTable["Test.MutatePart"] = PilCommandClassifications.ReadOnly;
+                testTable["Diagnostic.Ping"] = PilCommandClassifications.ReadOnly;
+                testTable.Remove("Diagnostic.Ping");
+                Check(testClassifier.Classify("Test.MutatePart") == PilCommandClassifications.Mutating, "Classifier holds defensive copy of table");
+            });
+
+            RunTest("Empty classifier table makes EVERYTHING Unknown (even Diagnostic.Ping)", () =>
+            {
+                var emptyClassifier = new PilCommandClassifier(new Dictionary<string, string>(StringComparer.Ordinal));
+                Check(emptyClassifier.Classify("Diagnostic.Ping") == PilCommandClassifications.Unknown, "Empty table -> Diagnostic.Ping Unknown");
+                Check(emptyClassifier.Classify("Diagnostic.GetCadStatus") == PilCommandClassifications.Unknown, "Empty table -> Diagnostic.GetCadStatus Unknown");
+            });
+
+            RunTest("Classifier public signatures contain no bool flag or external classification parameter", () =>
+            {
+                foreach (MethodInfo m in typeof(PilCommandClassifier).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static))
+                {
+                    if (m.DeclaringType == typeof(object)) continue;
+                    foreach (ParameterInfo p in m.GetParameters())
+                    {
+                        Check(p.ParameterType != typeof(bool), m.Name + " must not have bool parameter " + p.Name);
+                        Check(p.Name.IndexOf("isMutating", StringComparison.OrdinalIgnoreCase) < 0, m.Name + " must not have isMutating parameter");
+                        Check(p.ParameterType != typeof(string) || m.Name != "Classify" || p.Name == "commandName", "Classify parameter is exact command name string");
+                    }
+                }
+                MethodInfo classify = typeof(PilCommandClassifier).GetMethod("Classify");
+                Check(classify.GetParameters().Length == 1, "Classify takes exactly one argument (command name)");
+            });
+        }
+
+        private static void TestG2PermissionPolicyGroup()
+        {
+            RunTest("Default Deny: null or empty rules, or rules for other command/scope -> Deny", () =>
+            {
+                var policy = new PilPermissionPolicy();
+                var adapter = ActiveAdapter();
+
+                var dNull = policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, null);
+                Check(!dNull.Allowed && dNull.Effect == PilPermissionEffects.Deny && dNull.ReasonCode == PilPermissionReasonCodes.DefaultDeny, "Null rules -> Deny DefaultDeny");
+
+                var dEmpty = policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, new List<PilPermissionRule>());
+                Check(!dEmpty.Allowed && dEmpty.ReasonCode == PilPermissionReasonCodes.DefaultDeny, "Empty rules -> Deny DefaultDeny");
+
+                var otherCmd = new List<PilPermissionRule> { Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Allow, PilPermissionScopes.Session) };
+                Check(!policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, otherCmd).Allowed, "Allow for another command does not cover Ping");
+
+                var otherScope = new List<PilPermissionRule> { Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument) };
+                Check(!policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, otherScope).Allowed, "Allow for active-document scope does not cover session scope request");
+
+                var nullRuleItem = new List<PilPermissionRule> { null };
+                Check(!policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, nullRuleItem).Allowed, "Null rule entries ignored -> Default Deny");
+            });
+
+            RunTest("Explicit Allow for both diagnostic commands under Active+Ready and matching scope -> Allow", () =>
+            {
+                var policy = new PilPermissionPolicy();
+                var adapter = ActiveAdapter();
+                var rules = new List<PilPermissionRule>
+                {
+                    Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.Session),
+                    Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument),
+                    Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument)
+                };
+
+                var d1 = policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                Check(d1.Allowed && d1.Effect == PilPermissionEffects.Allow && d1.ReasonCode == PilPermissionReasonCodes.Allowed && d1.Classification == PilCommandClassifications.ReadOnly, "Ping allowed in session scope");
+
+                var d2 = policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, rules);
+                Check(d2.Allowed, "Ping allowed in active-document scope with matching rule");
+
+                var d3 = policy.Evaluate("Diagnostic.GetCadStatus", adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, rules);
+                Check(d3.Allowed && d3.Classification == PilCommandClassifications.ReadOnly, "GetCadStatus allowed in active-document scope");
+
+                Check(!policy.Evaluate("Diagnostic.GetCadStatus", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, rules).Allowed, "GetCadStatus denied in session scope when only active-document rule exists");
+            });
+
+            RunTest("Deny Overrides: explicit Deny (or unknown effect) overrides Allow; case/order independent", () =>
+            {
+                var policy = new PilPermissionPolicy();
+                var adapter = ActiveAdapter();
+                var allowRules = new List<PilPermissionRule> { Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument) };
+
+                // Sanity baseline Allow
+                Check(policy.Evaluate("Diagnostic.GetCadStatus", adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, allowRules).Allowed, "Baseline Allow before adding Deny");
+
+                var withDenyAfter = new List<PilPermissionRule>(allowRules) { Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Deny, PilPermissionScopes.ActiveDocument) };
+                var withDenyBefore = new List<PilPermissionRule> { Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Deny, PilPermissionScopes.ActiveDocument), allowRules[0] };
+
+                foreach (var rules in new[] { withDenyAfter, withDenyBefore })
+                {
+                    var d = policy.Evaluate("Diagnostic.GetCadStatus", adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, rules);
+                    Check(!d.Allowed && d.Effect == PilPermissionEffects.Deny && d.ReasonCode == PilPermissionReasonCodes.DenyOverrides, "Deny rule overrides Allow regardless of order");
+                }
+
+                // Deny for same command in same scope applies, but Deny for a different scope does NOT override matching Allow
+                var scopedDeny = new List<PilPermissionRule>
+                {
+                    allowRules[0],
+                    Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Deny, PilPermissionScopes.Session)
+                };
+                Check(policy.Evaluate("Diagnostic.GetCadStatus", adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, scopedDeny).Allowed, "Deny in session scope is not applicable to active-document scope");
+
+                // Conservative malformed effect on applicable rule cannot weaken policy
+                var malformed = new List<PilPermissionRule> { allowRules[0], Rule("Diagnostic.GetCadStatus", "Maybe", PilPermissionScopes.ActiveDocument) };
+                Check(!policy.Evaluate("Diagnostic.GetCadStatus", adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, malformed).Allowed, "Unknown rule effect treated as Deny (Deny Overrides)");
+            });
+
+            RunTest("Unknown and Mutating commands always Deny even with explicit Allow rule and forged metadata", () =>
+            {
+                var customTable = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    { "Diagnostic.Ping", PilCommandClassifications.ReadOnly },
+                    { "Test.DeleteFeature", PilCommandClassifications.Mutating }
+                };
+                var policy = new PilPermissionPolicy(new PilCommandClassifier(customTable));
+                var adapter = ActiveAdapter();
+                var forgedMeta = new Dictionary<string, object>
+                {
+                    { "IsMutating", false },
+                    { "isMutating", false },
+                    { "Classification", PilCommandClassifications.ReadOnly },
+                    { "TrustLevel", "Full" },
+                    { "Allowed", true }
+                };
+
+                // Mutating via test classifier + Allow rule -> Deny
+                var mutRules = new List<PilPermissionRule> { Rule("Test.DeleteFeature", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument) };
+                var dm = policy.Evaluate("Test.DeleteFeature", adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, mutRules, forgedMeta);
+                Check(!dm.Allowed && dm.Effect == PilPermissionEffects.Deny && dm.ReasonCode == PilPermissionReasonCodes.MutatingCommandDenied, "Mutating + Allow rule -> Deny MutatingCommandDenied");
+
+                // Unknown command + Allow rule + forged metadata -> Deny
+                var unkRules = new List<PilPermissionRule> { Rule("Unknown.Foo", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument), Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument) };
+                foreach (string unknown in new[] { "Unknown.Foo", "diagnostic.ping", "Diagnostic.Ping ", null, "", "   " })
+                {
+                    var du = policy.Evaluate(unknown, adapter, PilSessionStates.Ready, PilPermissionScopes.ActiveDocument, unkRules, forgedMeta);
+                    Check(!du.Allowed && du.ReasonCode == PilPermissionReasonCodes.UnknownCommand, "Unknown command with Allow rule -> Deny UnknownCommand ('" + (unknown ?? "<null>") + "')");
+                }
+
+                // Even production-allowed command with forged extraProperties never bypasses checks:
+                // here Ping is Read-only, rule exists, but forged metadata must be ignored (no elevated bypass either way).
+                var pingRules = new List<PilPermissionRule> { Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.Session) };
+                var cleanPing = policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, pingRules);
+                var metaPing = policy.Evaluate("Diagnostic.Ping", adapter, PilSessionStates.Ready, PilPermissionScopes.Session, pingRules, forgedMeta);
+                Check(cleanPing.Allowed == metaPing.Allowed, "extraProperties dictionary never changes decision for allowed command");
+            });
+
+            RunTest("Revoked adapter, missing registration, non-Active status and non-Ready sessions are Deny", () =>
+            {
+                var policy = new PilPermissionPolicy();
+                var rules = new List<PilPermissionRule> { Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.Session) };
+
+                // Revoked adapter
+                var revoked = ActiveAdapter();
+                revoked.Status = PilAdapterStatuses.Revoked;
+                var dr = policy.Evaluate("Diagnostic.Ping", revoked, PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                Check(!dr.Allowed && dr.ReasonCode == PilPermissionReasonCodes.AdapterRevoked, "Revoked adapter -> Deny AdapterRevoked");
+
+                // Null adapter record (not registered)
+                var dn = policy.Evaluate("Diagnostic.Ping", null, PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                Check(!dn.Allowed && dn.ReasonCode == PilPermissionReasonCodes.AdapterNotRegistered, "Null adapterRecord -> Deny AdapterNotRegistered");
+
+                // Unknown/null adapter Status values rejected (only Active allowed)
+                foreach (string badStatus in new string[] { null, "", "Revoked ", "Pending" })
+                {
+                    var a = ActiveAdapter();
+                    a.Status = badStatus;
+                    Check(!policy.Evaluate("Diagnostic.Ping", a, PilSessionStates.Ready, PilPermissionScopes.Session, rules).Allowed, "Non-Active adapter Status rejected ('" + (badStatus ?? "<null>") + "')");
+                }
+
+                // Non-Ready session states rejected
+                foreach (string state in new[] { PilSessionStates.Authenticating, PilSessionStates.Registering, PilSessionStates.Disconnected, "ready", "PreAuth", null, "" })
+                {
+                    var ds = policy.Evaluate("Diagnostic.Ping", ActiveAdapter(), state, PilPermissionScopes.Session, rules);
+                    Check(!ds.Allowed && ds.ReasonCode == PilPermissionReasonCodes.SessionNotReady, "Non-Ready session state rejected ('" + (state ?? "<null>") + "')");
+                }
+            });
+
+            RunTest("Scope mismatch cases ('other-document' vs 'active-document', wrong case, null) all Deny", () =>
+            {
+                var policy = new PilPermissionPolicy();
+                var adapter = ActiveAdapter();
+                var rules = new List<PilPermissionRule>
+                {
+                    Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument),
+                    Rule("Diagnostic.GetCadStatus", PilPermissionEffects.Allow, PilPermissionScopes.Session)
+                };
+
+                foreach (string badScope in new[] { "other-document", "Other-Document", "Active-Document", "ACTIVE-DOCUMENT", " document ", "", "   ", null, "project" })
+                {
+                    var d = policy.Evaluate("Diagnostic.GetCadStatus", adapter, PilSessionStates.Ready, badScope, rules);
+                    Check(!d.Allowed && d.ReasonCode == PilPermissionReasonCodes.ScopeMismatch, "Invalid scope rejected ('" + (badScope ?? "<null>") + "')");
+                }
+            });
+
+            RunTest("Public signatures of PilPermissionPolicy and PilCommandClassifier accept NO bool/external classification flag", () =>
+            {
+                var typesToCheck = new[] { typeof(PilPermissionPolicy), typeof(PilCommandClassifier) };
+                foreach (Type t in typesToCheck)
+                {
+                    foreach (MethodBase member in t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static).Cast<MethodBase>().Concat(t.GetConstructors()))
+                    {
+                        foreach (ParameterInfo p in member.GetParameters())
+                        {
+                            Check(p.ParameterType != typeof(bool), t.Name + "." + member.Name + " parameter " + p.Name + " must not be bool");
+                            Check(!string.Equals(p.Name, "isMutating", StringComparison.OrdinalIgnoreCase), t.Name + "." + member.Name + " must not have isMutating parameter");
+                            Check(p.ParameterType != typeof(PilCommandClassifications) && p.ParameterType.Name != "Classification", t.Name + "." + member.Name + " must not accept external classification object/string as classification parameter (" + p.Name + ")");
+                            Check(p.ParameterType != typeof(PilPermissionDecision), t.Name + "." + member.Name + " must not accept external decision");
+                        }
+                    }
+                }
+            });
+        }
+
+        private static void TestG2SessionRulesAndModelsGroup()
+        {
+            RunTest("Allowed transitions: Active -> Completed/Cancelled/Interrupted/Failed and Active -> CancelRequested -> Cancelled", () =>
+            {
+                foreach (string terminal in new[] { CoreOperationStatuses.Completed, CoreOperationStatuses.Cancelled, CoreOperationStatuses.Interrupted, CoreOperationStatuses.Failed })
+                {
+                    var op = new PilActiveOperationState { OperationId = NewLowerGuid(), Status = CoreOperationStatuses.Active };
+                    Check(PilSessionOperationRules.CanTransition(CoreOperationStatuses.Active, terminal), "CanTransition Active -> " + terminal);
+                    Check(PilSessionOperationRules.TryTransition(op, terminal) && op.Status == terminal, "TryTransition Active -> " + terminal + " applied");
+                }
+
+                var cancelOp = new PilActiveOperationState { OperationId = NewLowerGuid(), Status = CoreOperationStatuses.Active };
+                Check(PilSessionOperationRules.TryTransition(cancelOp, CoreOperationStatuses.CancelRequested), "Active -> CancelRequested applied");
+                Check(cancelOp.Status == CoreOperationStatuses.CancelRequested, "Status is CancelRequested");
+                Check(PilSessionOperationRules.TryTransition(cancelOp, CoreOperationStatuses.Cancelled), "CancelRequested -> Cancelled applied");
+                Check(cancelOp.Status == CoreOperationStatuses.Cancelled, "Status is Cancelled");
+            });
+
+            RunTest("Terminal states reject every further transition and never change Status (conservative)", () =>
+            {
+                string[] terminals = { CoreOperationStatuses.Completed, CoreOperationStatuses.Cancelled, CoreOperationStatuses.Interrupted, CoreOperationStatuses.Failed };
+                string[] targets = { CoreOperationStatuses.Active, CoreOperationStatuses.CancelRequested, CoreOperationStatuses.Completed, CoreOperationStatuses.Cancelled, CoreOperationStatuses.Interrupted, CoreOperationStatuses.Failed, null, "", "Unknown" };
+                foreach (string from in terminals)
+                {
+                    foreach (string to in targets)
+                    {
+                        var op = new PilActiveOperationState { OperationId = NewLowerGuid(), Status = from };
+                        Check(!PilSessionOperationRules.CanTransition(from, to), "CanTransition(" + from + " -> " + (to ?? "null") + ") == false");
+                        Check(!PilSessionOperationRules.TryTransition(op, to), "TryTransition(" + from + " -> " + (to ?? "null") + ") returns false");
+                        Check(op.Status == from, "Status preserved as " + from + " after rejected transition");
+                    }
+                }
+            });
+
+            RunTest("Explicit scenario sequences Active->Interrupted->Completed, Active->Cancelled->Completed, Active->Failed->Active", () =>
+            {
+                var interrupted = new PilActiveOperationState { OperationId = NewLowerGuid(), Status = CoreOperationStatuses.Active };
+                Check(PilSessionOperationRules.TryTransition(interrupted, CoreOperationStatuses.Interrupted), "Active -> Interrupted applied");
+                Check(!PilSessionOperationRules.TryTransition(interrupted, CoreOperationStatuses.Completed), "Interrupted -> Completed rejected (late completion)");
+                Check(interrupted.Status == CoreOperationStatuses.Interrupted, "Status remains Interrupted (not overwritten by late response)");
+                Check(!PilSessionOperationRules.TryTransition(interrupted, CoreOperationStatuses.Cancelled), "Interrupted -> Cancelled also rejected");
+
+                var cancelled = new PilActiveOperationState { OperationId = NewLowerGuid(), Status = CoreOperationStatuses.Active };
+                Check(PilSessionOperationRules.TryTransition(cancelled, CoreOperationStatuses.Cancelled), "Active -> Cancelled applied");
+                Check(!PilSessionOperationRules.TryTransition(cancelled, CoreOperationStatuses.Completed), "Cancelled -> Completed rejected");
+                Check(cancelled.Status == CoreOperationStatuses.Cancelled, "Status remains Cancelled");
+
+                var failed = new PilActiveOperationState { OperationId = NewLowerGuid(), Status = CoreOperationStatuses.Active };
+                Check(PilSessionOperationRules.TryTransition(failed, CoreOperationStatuses.Failed), "Active -> Failed applied");
+                Check(!PilSessionOperationRules.TryTransition(failed, CoreOperationStatuses.Active), "Failed -> Active rejected (no reactivation)");
+                Check(failed.Status == CoreOperationStatuses.Failed, "Status remains Failed");
+
+                // Repeat transition into same terminal is not re-applied (returns false, no effect)
+                Check(!PilSessionOperationRules.TryTransition(cancelled, CoreOperationStatuses.Cancelled), "Repeat Cancelled -> Cancelled returns false (idempotent no-op, not re-executed)");
+
+                // Unknown/null statuses and mismatched OperationId rejected conservatively
+                var badCur = new PilActiveOperationState { Status = "BogusStatus" };
+                Check(!PilSessionOperationRules.TryTransition(badCur, CoreOperationStatuses.Completed) && badCur.Status == "BogusStatus", "Unknown current status never transitions");
+                Check(!PilSessionOperationRules.TryTransition(null, CoreOperationStatuses.Completed), "Null operation rejected without exception");
+                Check(!PilSessionOperationRules.CanTransition(CoreOperationStatuses.Active, null), "Active -> null target rejected");
+
+                // Late response with another OperationId cannot complete current operation
+                var guardOp = new PilActiveOperationState { OperationId = NewLowerGuid(), Status = CoreOperationStatuses.Active };
+                Check(!PilSessionOperationRules.TryTransition(guardOp, NewLowerGuid(), CoreOperationStatuses.Completed), "Response for different OperationId rejected");
+                Check(guardOp.Status == CoreOperationStatuses.Active, "Status stays Active for mismatched OperationId");
+                Check(PilSessionOperationRules.TryTransition(guardOp, guardOp.OperationId, CoreOperationStatuses.Completed), "Matching OperationId completes Active -> Completed");
+            });
+
+            RunTest("Automatic retry is never allowed for any state; CancellationToken present and isolated in memory", () =>
+            {
+                using (var cts = new CancellationTokenSource())
+                {
+                    foreach (string st in new[] { CoreOperationStatuses.Active, CoreOperationStatuses.CancelRequested, CoreOperationStatuses.Completed, CoreOperationStatuses.Cancelled, CoreOperationStatuses.Interrupted, CoreOperationStatuses.Failed, null, "Weird" })
+                    {
+                        var op = new PilActiveOperationState { Status = st, CancellationToken = cts.Token };
+                        Check(!PilSessionOperationRules.IsAutomaticRetryAllowed(op), "IsAutomaticRetryAllowed always false for " + (st ?? "null"));
+                    }
+                    var withToken = new PilActiveOperationState { Status = CoreOperationStatuses.Active, CancellationToken = cts.Token };
+                    Check(!withToken.CancellationToken.IsCancellationRequested, "Fresh CancellationToken not cancelled");
+                    cts.Cancel();
+                    Check(withToken.CancellationToken.IsCancellationRequested, "In-memory CancellationToken propagates cancellation");
+                }
+            });
+
+            RunTest("Models minimal invariants and PilAdapterRecord exact 5 fields (no extra fields, no IOperationAuditRepository)", () =>
+            {
+                PropertyInfo[] props = typeof(PilAdapterRecord).GetProperties(BindingFlags.Public | BindingFlags.Instance);
+                Check(props.Length == 5, "PilAdapterRecord has exactly 5 properties (got " + props.Length + ")");
+                string[] expectedNames = { "AdapterId", "AdapterKind", "Status", "CreatedUtc", "UpdatedUtc" };
+                foreach (string name in expectedNames)
+                    Check(props.FirstOrDefault(p => p.Name == name && p.PropertyType == typeof(string)) != null, "PilAdapterRecord string property " + name);
+
+                Check(PilAdapterStatuses.IsKnown("Active") && PilAdapterStatuses.IsKnown("Revoked") && !PilAdapterStatuses.IsKnown("Ready"), "PilAdapterStatuses Active/Revoked only");
+                Check(PilSessionStates.IsKnown("Authenticating") && PilSessionStates.IsKnown("Registering") && PilSessionStates.IsKnown("Ready") && PilSessionStates.IsKnown("Disconnected") && !PilSessionStates.IsKnown("Revoked"), "PilSessionStates 4 canonical states (Revoked is adapter status, not session state)");
+
+                var asm = typeof(PilAdapterRecord).Assembly;
+                Check(asm.GetType("SolidPilot.Core.Integration.IOperationAuditRepository") == null, "IOperationAuditRepository is NOT created in Core");
+
+                // IAdapterRegistryRepository exposes only Task/PilAdapterRecord/CancellationToken/string — no SQL types.
+                Check(typeof(IAdapterRegistryRepository).IsInterface, "IAdapterRegistryRepository is an interface");
+                foreach (MethodInfo m in typeof(IAdapterRegistryRepository).GetMethods())
+                {
+                    string ns = m.ReturnType.Namespace ?? "";
+                    Check(!ns.Contains("Sqlite") && !ns.Contains("SqlClient") && !ns.Contains("Data.Common"), "Repository return type has no SQL/SQLite types: " + m.Name);
+                    foreach (Type ga in m.ReturnType.GetGenericArguments())
+                        Check(!((ga.Namespace ?? "").Contains("Sqlite")) && ga != typeof(PilActiveOperationState), "Repository does not expose operation audit/persistence models in returns: " + m.Name);
+                    foreach (ParameterInfo p in m.GetParameters())
+                        Check(!(p.ParameterType.Namespace ?? "").Contains("Sqlite") && !p.ParameterType.Name.Contains("DbConnection"), "Repository parameter has no SQL/SQLite types: " + m.Name);
+                }
+            });
+
+            RunTest("Architecture checks: Core DLL has no references to Contracts/Host/UI/Sqlite/SolidWorks; status strings byte-equal", () =>
+            {
+                var coreAsm = typeof(PilAdapterRecord).Assembly;
+                Check(coreAsm.GetName().Name == "SolidPilot.Core", "Models live in SolidPilot.Core assembly");
+
+                string[] referenced = coreAsm.GetReferencedAssemblies().Select(a => a.Name).ToArray();
+                foreach (string forbidden in new[] { "SolidPilot.Contracts", "SolidPilot.ApplicationHost", "SolidPilot.UI", "Microsoft.Data.Sqlite" })
+                    Check(!referenced.Contains(forbidden), "Core.dll does not reference " + forbidden);
+                Check(!referenced.Any(n => n != null && n.StartsWith("SolidWorks", StringComparison.OrdinalIgnoreCase)), "Core.dll does not reference SolidWorks interop assemblies");
+
+                // Core IL type references also must not mention forbidden namespaces (check loaded types' field/property/method types for new G-2 types)
+                foreach (Type g2Type in new[] { typeof(PilAdapterRecord), typeof(PilActiveOperationState), typeof(PilCommandClassifier), typeof(PilPermissionPolicy), typeof(PilSessionOperationRules), typeof(IAdapterRegistryRepository) })
+                {
+                    Check(g2Type.Assembly == coreAsm, g2Type.Name + " declared in SolidPilot.Core");
+                }
+
+                // Byte-for-byte equality of the 4 terminal status strings between Core and Contracts
+                Check(CoreOperationStatuses.Completed == PilOperationStatuses.Completed, "Completed status string identical to Contracts");
+                Check(CoreOperationStatuses.Cancelled == PilOperationStatuses.Cancelled, "Cancelled status string identical to Contracts");
+                Check(CoreOperationStatuses.Interrupted == PilOperationStatuses.Interrupted, "Interrupted status string identical to Contracts");
+                Check(CoreOperationStatuses.Failed == PilOperationStatuses.Failed, "Failed status string identical to Contracts");
             });
         }
 
