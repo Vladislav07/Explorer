@@ -521,3 +521,55 @@ Untracked — ровно новый файл `PilProtectedTransport.cs` и эт�
 ```
 
 **Остановка после корректировки G-4:** работа остановлена после подготовки отчёта. Следующий этап (G-5, реальный AddIn, реальное Pairing, Credential Manager, SOLIDWORKS, COM) **не начинается** без отдельного явного разрешения пользователя.
+
+---
+
+# Дополнение B. Контрольная проверка по заданию «Устранение замечаний по криптографической защите» (5 пунктов)
+
+**Дата проверки:** 28.12.2026.
+**Локальная ветка и `HEAD` на старте задачи:** `main`, `HEAD = 542e0f50c01756d9672c094817e95a58c10be4ed` (`542e0f5 G-4`).
+**Состояние рабочего дерева на старте:** `git status --short --untracked-files=all` — **пусто**. Пользователь закоммитил корректировку G-4 из «Дополнения A» самостоятельно (коммит `542e0f5`).
+
+### Что проверено по 5 пунктам задания и изменялся ли код
+Построчной проверкой исходников и фактическими прогонами подтверждено, что **все 5 пунктов уже реализованы** в закоммиченном коде `HEAD = 542e0f5`. Чтобы не переписывать рабочий проверенный код без причины (принцип минимального надёжного изменения и «не менять за пределами необходимого объёма»), **дополнительных изменений кода в этом проходе не вносилось**. Проведены свежие сборки и полные прогоны тестов, а этот отчёт обновлён их результатами.
+
+| Пункт задания | Фактическое место в коде и подтверждённая реализация |
+|---|---|
+| **1. HKDF-SHA256: общий секрет как IKM, два независимых направленных ключа** | `src/SolidPilot.ApplicationHost/Integration/PilHandshakeService.cs:163–204` (`DeriveDirectionalSessionKeys`): `salt = SHA256(ClientNonce \|\| ServerNonce)`, `PRK = HMACSHA256(key = salt).ComputeHash(sharedSecret)` (строки 193–195 — **сам `sharedSecret` является IKM**, а не публичные nonce), затем два раздельных HKDF-Expand 32 байта с разными метками `"K_HostToAddIn"` и `"K_AddInToHost"` + версией протокола + `AdapterId` + `AdapterInstanceId` в `info` (`BuildKeyInfo`), плюс защитная проверка неравенства ключей. Роли назначаются с противоположным порядком на Host (`CreateForHost`: send=`K_HostToAddIn`, receive=`K_AddInToHost`) и AddIn (`CreateForAddIn`: send=`K_AddInToHost`, receive=`K_HostToAddIn`). |
+| **2. HMAC-SHA256 на все рабочие сообщения после handshake, MAC по всем полям включая payload и sequence** | Оболочка `PilProtectedFrame` в `src/SolidPilot.ApplicationHost/Integration/PilProtectedTransport.cs` (собственный `DataContractJsonSerializer`, UTF-8 без BOM — общий `IpcEnvelope` и его сериализация не менялись, SHA-256 подтверждены ниже). `PilProtectedFrameCodec.ComputeMacBytes` покрывает домен, версию протокола и версию оболочки, `Direction`, `Sequence` (`int64` LE), `MessageType`, `MessageId`, `RequestId`, `OperationId` (с явным null-маркером) и точные UTF-8 байты `Payload`. В `PilBridgeSession.cs` все исходящие кадры после handshake упаковываются в `PilProtectedFrame` (`SendEnvelopeAsync`), все входящие после handshake декодируются только как `PilProtectedFrame` и проходят `VerifyInboundFrame` (`_endToEnd == null` или незащищённый кадр → отказ и закрытие сеанса). |
+| **3. Строгая replay protection на реальном пути, MAC перед счётчиком** | `PilEndToEndEndpoint.VerifyInboundFrame` (`PilProtectedTransport.cs:265–313`): структура → **проверка MAC (`FixedTimeEquals`)** (строки 282–287, при ошибке `AuthFailed` и счётчик не меняется) → проверка `Direction` → атомарная проверка и обновление `_receiveGuard.TryAcceptInbound` (строка 296, `PilSessionSequenceGuard` с отдельными счётчиками направлений, начало с `1`, отказ `<= last` — повтор/меньшее, пропуски разрешены, переполнение `long.MaxValue` исключено и завершает сеанс отказом `SequenceExhausted` без отправки в транспорт). Только при `verified.Accepted == true` `PilBridgeSession` вызывает `HandleAuthenticatedMessageAsync` (dispatch). Отказ сеанса закрывает поток и переводит активные операции в памяти в `Interrupted` без повторов. |
+| **4. Bridge не получает секрет/ключи, тестовый узел AddIn** | `PilBridgeSession` и `PilBridgeServer` работают на стороне Host и не передают секрет Bridge'у. В тестах группы 22 непрозрачный посредник `OpaqueBridgePipeProxy` получает в конструкторе только имена pipe и перекачивает сырые `byte[]` между двумя Named Pipes (рефлексионно проверено отсутствие полей ключей/секретов); конечный AddIn имитируется `SimulatedE2EClient` с тестовым общим секретом, сам вычисляющий `ClientProof`, проверяющий `ServerProof` и MAC/sequence рабочих кадров. |
+| **5. Управление операциями внутри `PilBridgeSession`, без `PilOperationCoordinator.cs`** | Проверено списком файлов `src/SolidPilot.ApplicationHost/Integration/` — файла `PilOperationCoordinator.cs` нет. Активные операции и их переходы в `Interrupted` в памяти обрабатываются внутри `PilBridgeSession` через `Core.PilSessionOperationRules`. |
+
+### Сохранение остальных ограничений (проверено хэшами)
+- **UI IPC не изменялся:** SHA-256 `IpcEnvelope.cs` = `6edf33b74661ae4f15a5b768b3530b280ad3fa0263f55a05f0c29c12af8ebda3`, `IpcMessageCodec.cs` = `52f3845dcff0c462b70451fe7d5365ce97ba8f0614aa191194e441cbb34bb0ab` (прежние значения).
+- `.sln` (`d348da012c908fe8d7a938fce797d20153b964d9cea0819eb8d00d74bec5c2c4`) и все 4 основных `.csproj` (`Contracts` `b0eb7f2f0253dcc94b1cf3c073ca94c3705009d53ef1727b7fe77c4cc1d61619`, `Core` `9f9f294b3169d61c9c135ed1802f9af8947a28d4fb41ea6eea3c8f4241c80838`, `ApplicationHost` `b396e593a5e1e39080a66811985a943d3cc7742360a7d595ea41545cafb88ac0`, `UI` `bd1aa849a77f6214125f44e3545a3480083c677794463edf76de3e2c3c4b9e92`) не менялись; `CLAUDE.md` (`e202079c…`) и `_V1.md` (`ff8d0d69…`) не менялись.
+- Реальное Pairing, Windows Credential Manager, реальные записи `Adapter` и SQLite/схема не трогались (`git status` по этим путям пуст). SOLIDWORKS, COM и GitHub не вызывались.
+
+### Фактические команды и результаты сборки и тестов в этом проходе
+Выполнены команды сборки:
+- `dotnet build src/SolidPilot.Contracts/SolidPilot.Contracts.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build src/SolidPilot.Core/SolidPilot.Core.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build src/SolidPilot.ApplicationHost/SolidPilot.ApplicationHost.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+
+Запуск тестов (два полных прогона подряд, только в изолированном контуре):
+`./integrations/solidworks/tests/Pil.G1.Contracts.Tests/bin/Release/net10.0/Pil.G1.Contracts.Tests.exe`
+- **Прогон 1:** `SUMMARY: Passed = 2471, Failed = 0, Total = 2471` — **exit code = 0**.
+- **Прогон 2:** `SUMMARY: Passed = 2471, Failed = 0, Total = 2471` — **exit code = 0**.
+- `Skipped = 0` (механизма пропуска в runner нет).
+- По группам в обоих прогонах: группы 1–16 (регрессия G-1…G-3) = **2122 passed / 0 failed** (1:100, 2:33, 3:91, 4:50, 5:320, 6:250, 7:34, 8:53, 9:667, 10:76, 11:37, 12:87, 13:191, 14:62, 15:42, 16:29); группа 17 (HKDF/HMAC/Base64URL/sequence) = **45/0**; группа 18 (handshake, ID, повторные handshake proofs, PreAuth/разрывы на pipe) = **102/0**; группа 19 (границы Pairing/секретов) = **23/0**; группа 20 (Fail-Closed реестра) = **11/0**; группа 21 (реальные дочерние Host процессы и **регрессия UI IPC** `PingRequest`/`HostShutdownRequest` и независимость от UI pipe) = **25/0**; группа 22 (E2E двунаправленная аутентификация через непрозрачный Bridge, подмена payload/полей заголовка, повторные/меньшие sequence, независимость счётчиков, отказ переполнения и запрет ключей Bridge) = **141/0**; +2 проверки вне групп (неизменность пользовательской БД). Все тесты выполнялись в изолированном контуре (`%TEMP%` GUID БД и тестовые pipe `SolidPilot.Test.*`).
+
+### Затронутые файлы в этом проходе проверки
+- **Код не менялся** (0 файлов `.cs`/`.csproj` изменено — все 5 требований уже присутствовали в коммите `542e0f5` и подтверждены прогонами).
+- Изменён только файл отчёта `Report_G-4 - Host Bridge integration foundation.md` (добавлено это «Дополнение B»).
+
+### Итоговый `git status` после этой проверки
+
+Фактический вывод `git status --short --untracked-files=all` (ветка `main`, `HEAD = 542e0f50c01756d9672c094817e95a58c10be4ed` не менялся, `git diff --cached` пуст, коммитов и push не выполнялось):
+
+```text
+ M "Report_G-4 - Host Bridge integration foundation.md"
+```
+
+**Остановка:** работа остановлена после проверки и обновления отчёта. Следующий этап без отдельного разрешения пользователя не начинается.
