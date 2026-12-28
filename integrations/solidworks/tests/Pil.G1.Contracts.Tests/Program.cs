@@ -9,6 +9,8 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Data.Sqlite;
+using SolidPilot.ApplicationHost.Persistence;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Contracts.Pil;
 using SolidPilot.Core.Integration;
@@ -33,6 +35,18 @@ namespace Pil.G1.Contracts.Tests
         {
             Console.OutputEncoding = new UTF8Encoding(false);
 
+            // G-3 DB safety guard: set SOLIDPILOT_DB_PATH to a brand-new temp file BEFORE any DB code runs,
+            // never to the user's real DB. Every G-3 test uses its own verified %TEMP% GUID folder as well.
+            string userDbDefaultPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolidPilot", "solidpilot.db");
+            long? userDbLengthBefore = File.Exists(userDbDefaultPath) ? (long?)new FileInfo(userDbDefaultPath).Length : null;
+            DateTime? userDbLastWriteBefore = File.Exists(userDbDefaultPath) ? (DateTime?)File.GetLastWriteTimeUtc(userDbDefaultPath) : null;
+
+            string guardDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            string guardDbPath = Path.Combine(guardDir, "guard.db");
+            string previousEnvDbPath = Environment.GetEnvironmentVariable("SOLIDPILOT_DB_PATH");
+            Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", guardDbPath);
+
             RunGroup("1. Registry and separation from UI IPC types", TestRegistryAndUiSeparation);
             RunGroup("2. PreAuth whitelist (IsPreAuthAllowed)", TestPreAuthWhitelist);
             RunGroup("3. Direction tables (IsDirectionAllowed)", TestDirectionTables);
@@ -47,6 +61,21 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("12. G-2 Permission policy Default Deny, Deny Overrides, scope and signatures", TestG2PermissionPolicyGroup);
             RunGroup("13. G-2 Session operation rules, minimal models and Core dependency isolation", TestG2SessionRulesAndModelsGroup);
             RunGroup("14. G-2.1 Core policy hardening (closed allowlist, AdapterId, diagnostic domain)", TestG21HardeningGroup);
+            RunGroup("15. G-3 SQLite schema v1->v2 migration on isolated temp DBs", TestG3SchemaMigrationGroup);
+            RunGroup("16. G-3 SqliteAdapterRegistryRepository persistence and CHECK constraints", TestG3AdapterRepositoryGroup);
+
+            // Restore environment and verify the user's real DB (if any) was never modified.
+            Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);
+            SqliteConnection.ClearAllPools();
+            RunTest("User default DB (%LOCALAPPDATA%\\SolidPilot\\solidpilot.db) was never modified during runner", () =>
+            {
+                bool stillSame = userDbLengthBefore == null
+                    ? !File.Exists(userDbDefaultPath)
+                    : (File.Exists(userDbDefaultPath)
+                        && new FileInfo(userDbDefaultPath).Length == userDbLengthBefore.Value
+                        && File.GetLastWriteTimeUtc(userDbDefaultPath) == userDbLastWriteBefore.Value);
+                Check(stillSame, "Default user SQLite DB untouched (length and last-write UTC unchanged / still absent)");
+            });
 
             Console.WriteLine("=====================================================");
             Console.WriteLine(string.Format("SUMMARY: Passed = {0}, Failed = {1}, Total = {2}", _passedCount, _failedCount, _passedCount + _failedCount));
@@ -2073,6 +2102,544 @@ namespace Pil.G1.Contracts.Tests
 
                     // Positive: valid registration + Active + Ready + rule -> Allow for Adapter diagnostics
                     Check(policy.Evaluate(adapterCmd, ActiveAdapter(), PilSessionStates.Ready, scope, allowRules).Allowed, adapterCmd + " with valid Adapter trust/Ready/scope/rule -> Allow");
+                }
+            });
+        }
+
+        // Minimal isolated temp DB scope: unique 32-hex GUID folder directly under Path.GetTempPath().
+        private sealed class G3TempDb : IDisposable
+        {
+            public readonly string DirectoryPath;
+            public readonly string DatabasePath;
+            private readonly string _previousEnvPath;
+
+            public G3TempDb()
+            {
+                _previousEnvPath = Environment.GetEnvironmentVariable(DatabasePaths.TestPathEnvironmentVariable);
+                string folderName = Guid.NewGuid().ToString("N"); // pure GUID folder name per plan G-3 line 986
+                string dir = Path.GetFullPath(Path.Combine(Path.GetTempPath(), folderName));
+                string tempRoot = Path.GetFullPath(Path.GetTempPath());
+                string localAppDataSolidPilot = Path.GetFullPath(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolidPilot"));
+
+                if (!dir.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) || string.Equals(dir, tempRoot, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Refusing temp DB dir outside Path.GetTempPath(): " + dir);
+                if (dir.StartsWith(localAppDataSolidPilot, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Refusing temp DB dir inside LocalApplicationData\\SolidPilot!");
+                if (!Guid.TryParseExact(folderName, "N", out _))
+                    throw new InvalidOperationException("Temp folder name is not a GUID N string");
+                if (Directory.Exists(dir))
+                    throw new InvalidOperationException("Temp folder unexpectedly already exists: " + dir);
+
+                string dbPath = Path.GetFullPath(Path.Combine(dir, "test.db"));
+                if (File.Exists(dbPath))
+                    throw new InvalidOperationException("Temp DB file unexpectedly already exists before creation");
+
+                Directory.CreateDirectory(dir);
+                DirectoryPath = dir;
+                DatabasePath = dbPath;
+
+                // Set SOLIDPILOT_DB_PATH for this test and verify DatabasePaths resolves to THIS temp DB, never user DB.
+                Environment.SetEnvironmentVariable(DatabasePaths.TestPathEnvironmentVariable, DatabasePath);
+                string resolved = Path.GetFullPath(DatabasePaths.ResolveDatabasePath());
+                if (!string.Equals(resolved, DatabasePath, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(resolved, Path.GetFullPath(DatabasePaths.GetDefaultDatabasePath()), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("SOLIDPILOT_DB_PATH guard failed: resolved path is not isolated temp DB");
+                }
+            }
+
+            public static void DeleteOnlyVerifiedG3TempDir(string dir, string dbPath)
+            {
+                if (string.IsNullOrWhiteSpace(dir) || string.IsNullOrWhiteSpace(dbPath)) return;
+                string fullDir = Path.GetFullPath(dir);
+                string tempRoot = Path.GetFullPath(Path.GetTempPath());
+                string leaf = Path.GetFileName(fullDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+
+                if (!fullDir.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) ||
+                    !Guid.TryParseExact(leaf, "N", out _))
+                {
+                    throw new InvalidOperationException("Refusing to delete directory not matching GUID folder in %TEMP%: " + fullDir);
+                }
+
+                SqliteConnection.ClearAllPools();
+                if (Directory.Exists(fullDir))
+                {
+                    Directory.Delete(fullDir, true);
+                }
+            }
+
+            public void Dispose()
+            {
+                SqliteConnection.ClearAllPools();
+                try
+                {
+                    DeleteOnlyVerifiedG3TempDir(DirectoryPath, DatabasePath);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(DatabasePaths.TestPathEnvironmentVariable, _previousEnvPath);
+                    SqliteConnection.ClearAllPools();
+                }
+            }
+        }
+
+        private static CancellationToken TestTimeoutToken()
+        {
+            // Bounded timeout (15 s) so any accidental nested Run* call on non-reentrant gate fails fast instead of hanging.
+            var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            return cts.Token;
+        }
+
+        private static void CreateV1FixtureDbWithSampleData(string dbPath, int conversationCount, int messageCount)
+        {
+            using (var conn = new SqliteConnection("Data Source=" + dbPath))
+            {
+                conn.Open();
+                using (var tx = conn.BeginTransaction(false))
+                {
+                    MethodInfo m = typeof(SchemaMigrator).GetMethod("ApplyVersion1Async", BindingFlags.NonPublic | BindingFlags.Static);
+                    if (m == null) throw new InvalidOperationException("ApplyVersion1Async not found");
+                    ((Task)m.Invoke(null, new object[] { conn, tx, CancellationToken.None })).GetAwaiter().GetResult();
+
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.Transaction = tx;
+                        cmd.CommandText = "PRAGMA user_version = 1;";
+                        cmd.ExecuteNonQuery();
+                    }
+
+                    tx.Commit();
+                }
+
+                for (int c = 1; c <= conversationCount; c++)
+                {
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = @"INSERT INTO Conversations (Id, Title, TitleManuallySet, CreatedUtc, UpdatedUtc, LastMessageUtc, LastModel)
+                            VALUES ($id, $title, 0, $t, $t, $t, 'test-model');";
+                        string id = "conv-" + c.ToString("D2");
+                        string t = "2026-12-28T10:00:0" + c + ".0000000Z";
+                        cmd.Parameters.AddWithValue("$id", id);
+                        cmd.Parameters.AddWithValue("$title", "Диалог №" + c);
+                        cmd.Parameters.AddWithValue("$t", t);
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+
+                for (int m = 1; m <= messageCount; m++)
+                {
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = @"INSERT INTO Messages (Id, ConversationId, [Sequence], Role, Content, ReasoningContent, Status, Model, CreatedUtc, UpdatedUtc, RequestId)
+                            VALUES ($id, $cid, $seq, 'user', $content, NULL, $status, 'test-model', $t, $t, $req);";
+                        int convIdx = ((m - 1) % conversationCount) + 1;
+                        cmd.Parameters.AddWithValue("$id", "msg-" + m.ToString("D2"));
+                        cmd.Parameters.AddWithValue("$cid", "conv-" + convIdx.ToString("D2"));
+                        cmd.Parameters.AddWithValue("$seq", m);
+                        cmd.Parameters.AddWithValue("$content", "Тестовое содержимое сообщения " + m + " «кавычки»");
+                        cmd.Parameters.AddWithValue("$status", m % 2 == 0 ? "Completed" : "Pending");
+                        cmd.Parameters.AddWithValue("$t", "2026-12-28T10:01:" + m.ToString("D2") + ".0000000Z");
+                        cmd.Parameters.AddWithValue("$req", "req-" + m);
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+            }
+
+            SqliteConnection.ClearAllPools();
+        }
+
+        private static void TestG3SchemaMigrationGroup()
+        {
+            RunTest("Fresh temp DB initializes to user_version=2 with ONLY Conversations, Messages, PilAdapters (NO PilOperations)", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    var mgr = new SqliteConnectionManager(temp.DatabasePath);
+                    new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+
+                    using (var conn = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        conn.Open();
+                        long userVersion = ScalarLong(conn, "PRAGMA user_version;");
+                        Check(userVersion == 2 && SchemaMigrator.CurrentSchemaVersion == 2, "user_version == 2 (and CurrentSchemaVersion == 2)");
+
+                        string quickCheck = Convert.ToString(ScalarObj(conn, "PRAGMA quick_check;"));
+                        Check(string.Equals(quickCheck, "ok", StringComparison.OrdinalIgnoreCase), "PRAGMA quick_check == ok");
+
+                        using (var fk = conn.CreateCommand())
+                        {
+                            fk.CommandText = "PRAGMA foreign_key_check;";
+                            using (var r = fk.ExecuteReader())
+                                Check(!r.Read(), "PRAGMA foreign_key_check returns no rows");
+                        }
+
+                        var tables = new List<string>();
+                        using (var cmd = conn.CreateCommand())
+                        {
+                            cmd.CommandText = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;";
+                            using (var r = cmd.ExecuteReader()) while (r.Read()) tables.Add(r.GetString(0));
+                        }
+                        Check(tables.Count == 3 && tables.Contains("Conversations") && tables.Contains("Messages") && tables.Contains("PilAdapters"),
+                            "Exactly 3 non-system user tables (Conversations, Messages, PilAdapters): " + string.Join(",", tables));
+
+                        Check(ScalarObj(conn, "SELECT name FROM sqlite_master WHERE name = 'PilOperations';") == null, "PilOperations table is ABSENT per V1 G-3");
+
+                        // PilAdapters has exactly 5 columns with exact names, TEXT type, NOT NULL and PK on AdapterId.
+                        var colNames = new List<string>();
+                        var pkCols = new List<string>();
+                        using (var cmd = conn.CreateCommand())
+                        {
+                            cmd.CommandText = "PRAGMA table_info(PilAdapters);";
+                            using (var r = cmd.ExecuteReader())
+                            {
+                                while (r.Read())
+                                {
+                                    colNames.Add(r.GetString(1));
+                                    Check(r.GetString(2) == "TEXT", "Column " + r.GetString(1) + " type TEXT");
+                                    Check(r.GetInt32(3) == 1, "Column " + r.GetString(1) + " NOT NULL");
+                                    if (r.GetInt32(5) > 0) pkCols.Add(r.GetString(1));
+                                }
+                            }
+                        }
+                        string[] expectedCols = { "AdapterId", "AdapterKind", "Status", "CreatedUtc", "UpdatedUtc" };
+                        Check(colNames.SequenceEqual(expectedCols), "PilAdapters columns exact 5 in F.5.1 order: " + string.Join(",", colNames));
+                        Check(pkCols.Count == 1 && pkCols[0] == "AdapterId", "Only PK on AdapterId");
+
+                        // No custom CREATE INDEX statements on PilAdapters (only implicit PK autoindex)
+                        long customIndexCount = ScalarLong(conn, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'PilAdapters' AND sql IS NOT NULL;");
+                        Check(customIndexCount == 0, "No extra CREATE INDEX on PilAdapters (count=" + customIndexCount + ")");
+
+                        // Confirm no secret/token/grant/nonce columns anywhere in PilAdapters
+                        Check(!colNames.Any(c => c.IndexOf("Secret", StringComparison.OrdinalIgnoreCase) >= 0
+                            || c.IndexOf("Grant", StringComparison.OrdinalIgnoreCase) >= 0
+                            || c.IndexOf("Nonce", StringComparison.OrdinalIgnoreCase) >= 0
+                            || c.IndexOf("Token", StringComparison.OrdinalIgnoreCase) >= 0
+                            || c.IndexOf("Hmac", StringComparison.OrdinalIgnoreCase) >= 0),
+                            "No secret/token/grant/nonce columns in PilAdapters");
+                    }
+                }
+            });
+
+            RunTest("v1 -> v2 migration preserves 2 Conversations and 3 Messages, creates empty PilAdapters, idempotent on repeat", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    CreateV1FixtureDbWithSampleData(temp.DatabasePath, 2, 3);
+
+                    // Verify initial state is v1 with expected fixture data
+                    using (var conn0 = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        conn0.Open();
+                        Check(ScalarLong(conn0, "PRAGMA user_version;") == 1, "Fixture starts at user_version = 1");
+                        Check(ScalarLong(conn0, "SELECT COUNT(*) FROM Conversations;") == 2, "Fixture has 2 Conversations");
+                        Check(ScalarLong(conn0, "SELECT COUNT(*) FROM Messages;") == 3, "Fixture has 3 Messages");
+                    }
+                    SqliteConnection.ClearAllPools();
+
+                    var mgr = new SqliteConnectionManager(temp.DatabasePath);
+                    new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+
+                    using (var conn = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        conn.Open();
+                        Check(ScalarLong(conn, "PRAGMA user_version;") == 2, "Migrated to user_version = 2");
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM Conversations;") == 2, "2 Conversations still present");
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM Messages;") == 3, "3 Messages still present");
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM PilAdapters;") == 0, "PilAdapters exists and is empty after migration");
+
+                        // Spot-check exact content/status values preserved
+                        using (var cmd = conn.CreateCommand())
+                        {
+                            cmd.CommandText = "SELECT Content, Status FROM Messages WHERE Id = 'msg-01';";
+                            using (var r = cmd.ExecuteReader())
+                            {
+                                Check(r.Read(), "msg-01 found");
+                                Check(r.GetString(0) == "Тестовое содержимое сообщения 1 «кавычки»" && r.GetString(1) == "Pending", "msg-01 Content and Status preserved byte-for-byte");
+                            }
+                        }
+
+                        // Repeat migration on v2 does not change data or structure
+                        int migratedAgain = new SchemaMigrator().MigrateAsync(conn, TestTimeoutToken()).GetAwaiter().GetResult();
+                        Check(migratedAgain == 2, "Repeat MigrateAsync returns version 2");
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM Conversations;") == 2 && ScalarLong(conn, "SELECT COUNT(*) FROM Messages;") == 3, "Repeat migration keeps counts intact");
+                        Check(ScalarLong(conn, "PRAGMA user_version;") == 2, "Repeat migration keeps user_version = 2");
+                    }
+                }
+            });
+
+            RunTest("Unsupported future schema user_version=3 rejected with controlled error and not downgraded", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    CreateV1FixtureDbWithSampleData(temp.DatabasePath, 1, 1);
+                    using (var conn = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        conn.Open();
+                        using (var cmd = conn.CreateCommand())
+                        {
+                            cmd.CommandText = "PRAGMA user_version = 3;";
+                            cmd.ExecuteNonQuery();
+                        }
+
+                        bool caught = false;
+                        string msg = null;
+                        try
+                        {
+                            new SchemaMigrator().MigrateAsync(conn, TestTimeoutToken()).GetAwaiter().GetResult();
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            caught = true;
+                            msg = ex.Message;
+                        }
+                        Check(caught && msg == "Database schema version 3 is newer than supported 2.", "user_version=3 rejected with expected message: " + msg);
+                        Check(ScalarLong(conn, "PRAGMA user_version;") == 3, "user_version stays 3 after rejection");
+                    }
+                }
+            });
+
+            RunTest("Rollback on artificial error during 1 -> 2 migration is atomic (user_version stays 1, no partial changes)", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    CreateV1FixtureDbWithSampleData(temp.DatabasePath, 2, 3);
+
+                    // Create a conflicting VIEW named PilAdapters so CREATE TABLE PilAdapters fails inside transaction AFTER BeginTransaction.
+                    using (var setup = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        setup.Open();
+                        using (var cmd = setup.CreateCommand())
+                        {
+                            cmd.CommandText = "CREATE VIEW PilAdapters AS SELECT 'view-row' AS Marker;";
+                            cmd.ExecuteNonQuery();
+                        }
+                    }
+                    SqliteConnection.ClearAllPools();
+
+                    bool failed = false;
+                    using (var conn = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        conn.Open();
+                        try
+                        {
+                            new SchemaMigrator().MigrateAsync(conn, TestTimeoutToken()).GetAwaiter().GetResult();
+                        }
+                        catch (SqliteException)
+                        {
+                            failed = true;
+                        }
+
+                        Check(failed, "Migration threw SqliteException on conflicting PilAdapters object");
+                        Check(ScalarLong(conn, "PRAGMA user_version;") == 1, "After rollback PRAGMA user_version remains 1 (transactional rollback)");
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'PilAdapters' AND type = 'view';") == 1, "Original conflicting view intact (rollback)");
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'PilAdapters';") == 0, "No partial PilAdapters table left behind");
+                        Check(ScalarLong(conn, "SELECT COUNT(*) FROM Conversations;") == 2 && ScalarLong(conn, "SELECT COUNT(*) FROM Messages;") == 3, "Existing data untouched by failed migration");
+                    }
+                }
+            });
+        }
+
+        private static object ScalarObj(SqliteConnection conn, string sql)
+        {
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = sql;
+                object v = cmd.ExecuteScalar();
+                return v == DBNull.Value ? null : v;
+            }
+        }
+
+        private static long ScalarLong(SqliteConnection conn, string sql)
+        {
+            object v = ScalarObj(conn, sql);
+            return v == null ? 0L : Convert.ToInt64(v);
+        }
+
+        private static void TestG3AdapterRepositoryGroup()
+        {
+            RunTest("Adapter registry: Save/Get/SetStatus, missing Adapter returns null/false, never auto-creates on SetStatus", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    var mgr = new SqliteConnectionManager(temp.DatabasePath);
+                    new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+                    var repo = new SqliteAdapterRegistryRepository(mgr);
+
+                    string id = NewLowerGuid();
+                    Check(repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult() == null, "Unknown AdapterId -> GetAdapterAsync returns null");
+                    Check(!repo.SetAdapterStatusAsync(id, PilAdapterStatuses.Revoked, TestTimeoutToken()).GetAwaiter().GetResult(), "SetStatus on missing AdapterId returns false");
+                    Check(repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult() == null, "SetStatus did NOT auto-create missing row");
+                    Check(!repo.SetAdapterStatusAsync("   ", PilAdapterStatuses.Revoked, TestTimeoutToken()).GetAwaiter().GetResult(), "Whitespace AdapterId returns false without exception");
+                    Check(repo.GetAdapterAsync("", TestTimeoutToken()).GetAwaiter().GetResult() == null, "Empty AdapterId GetAdapterAsync returns null");
+
+                    var rec = new PilAdapterRecord
+                    {
+                        AdapterId = id,
+                        AdapterKind = "solidworks",
+                        Status = PilAdapterStatuses.Active,
+                        CreatedUtc = "2026-12-28T11:00:00.0000000Z",
+                        UpdatedUtc = "2026-12-28T11:00:00.0000000Z"
+                    };
+                    repo.SaveAdapterAsync(rec, TestTimeoutToken()).GetAwaiter().GetResult();
+
+                    var loaded = repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult();
+                    Check(loaded != null && loaded.AdapterId == id && loaded.AdapterKind == "solidworks" && loaded.Status == PilAdapterStatuses.Active, "Saved Active adapter read back identically");
+                    Check(loaded.CreatedUtc == "2026-12-28T11:00:00.0000000Z" && loaded.UpdatedUtc == "2026-12-28T11:00:00.0000000Z", "Timestamps persisted verbatim");
+
+                    Check(repo.SetAdapterStatusAsync(id, PilAdapterStatuses.Revoked, TestTimeoutToken()).GetAwaiter().GetResult(), "SetStatus Active -> Revoked returns true");
+                    var revoked = repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult();
+                    Check(revoked.Status == PilAdapterStatuses.Revoked, "Status now Revoked");
+                    Check(revoked.CreatedUtc == "2026-12-28T11:00:00.0000000Z" && revoked.UpdatedUtc != "2026-12-28T11:00:00.0000000Z", "Revocation updates UpdatedUtc and preserves CreatedUtc (F.5.1)");
+                    Check(!string.IsNullOrWhiteSpace(revoked.UpdatedUtc) && DateTimeOffset.TryParse(revoked.UpdatedUtc, out _), "UpdatedUtc is a valid ISO-8601 UTC string");
+                }
+            });
+
+            RunTest("Persistence across two sequential new connections/managers (restart simulation) and Upsert keeps single row", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    string id = "adapter-record-" + Guid.NewGuid().ToString("N");
+
+                    var mgr1 = new SqliteConnectionManager(temp.DatabasePath);
+                    {
+                        new DatabaseInitializer(mgr1, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+                        var repo1 = new SqliteAdapterRegistryRepository(mgr1);
+                        repo1.SaveAdapterAsync(new PilAdapterRecord
+                        {
+                            AdapterId = id, AdapterKind = "solidworks", Status = PilAdapterStatuses.Active,
+                            CreatedUtc = "2026-12-28T09:00:00.0000000Z", UpdatedUtc = "2026-12-28T09:00:00.0000000Z"
+                        }, TestTimeoutToken()).GetAwaiter().GetResult();
+                        repo1.SetAdapterStatusAsync(id, PilAdapterStatuses.Revoked, TestTimeoutToken()).GetAwaiter().GetResult();
+                    }
+                    // Drop pooled connections between managers to prove on-disk persistence, not in-memory cache.
+                    SqliteConnection.ClearAllPools();
+
+                    var mgr2 = new SqliteConnectionManager(temp.DatabasePath);
+                    {
+                        // Opening manager 2 must NOT require re-migration or wipe data
+                        new DatabaseInitializer(mgr2, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+                        var repo2 = new SqliteAdapterRegistryRepository(mgr2);
+                        var persisted = repo2.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult();
+                        Check(persisted != null && persisted.Status == PilAdapterStatuses.Revoked, "Revoked status survived close/reopen of new connection manager");
+
+                        // Upsert behavior (V1 G-3 line 973): Save again updates existing record without creating a second row.
+                        repo2.SaveAdapterAsync(new PilAdapterRecord
+                        {
+                            AdapterId = id, AdapterKind = "solidworks", Status = PilAdapterStatuses.Active,
+                            CreatedUtc = "2026-12-28T12:00:00.0000000Z", UpdatedUtc = "2026-12-28T12:00:00.0000000Z"
+                        }, TestTimeoutToken()).GetAwaiter().GetResult();
+
+                        using (var conn = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                        {
+                            conn.Open();
+                            using (var cmd = conn.CreateCommand())
+                            {
+                                cmd.CommandText = "SELECT COUNT(*) FROM PilAdapters;";
+                                Check(Convert.ToInt64(cmd.ExecuteScalar()) == 1, "Only 1 row exists after Upsert (no duplicate AdapterId row)");
+                            }
+                        }
+                        var upserted = repo2.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult();
+                        Check(upserted.Status == PilAdapterStatuses.Active && upserted.CreatedUtc == "2026-12-28T09:00:00.0000000Z", "Upsert updated Status and preserved original CreatedUtc");
+                    }
+                }
+            });
+
+            RunTest("SQLite CHECK constraints reject invalid AdapterKind and Status and roll back cleanly (no partial writes)", () =>
+            {
+                using (var temp = new G3TempDb())
+                {
+                    var mgr = new SqliteConnectionManager(temp.DatabasePath);
+                    new DatabaseInitializer(mgr, new SchemaMigrator()).InitializeAsync(TestTimeoutToken()).GetAwaiter().GetResult();
+                    var repo = new SqliteAdapterRegistryRepository(mgr);
+
+                    string id = NewLowerGuid();
+                    repo.SaveAdapterAsync(new PilAdapterRecord
+                    {
+                        AdapterId = id, AdapterKind = "solidworks", Status = PilAdapterStatuses.Active,
+                        CreatedUtc = "2026-12-28T09:00:00.0000000Z", UpdatedUtc = "2026-12-28T09:00:00.0000000Z"
+                    }, TestTimeoutToken()).GetAwaiter().GetResult();
+
+                    // Invalid AdapterKind on Save -> SqliteException CHECK constraint, existing row not modified
+                    bool badKindFailed = false;
+                    try
+                    {
+                        repo.SaveAdapterAsync(new PilAdapterRecord
+                        {
+                            AdapterId = id, AdapterKind = "autocad", Status = PilAdapterStatuses.Active,
+                            CreatedUtc = "2026-12-28T12:00:00.0000000Z", UpdatedUtc = "2026-12-28T12:00:00.0000000Z"
+                        }, TestTimeoutToken()).GetAwaiter().GetResult();
+                    }
+                    catch (SqliteException ex)
+                    {
+                        badKindFailed = true;
+                        Check(ex.SqliteErrorCode == 19, "Invalid AdapterKind raises SQLITE_CONSTRAINT (19), got " + ex.SqliteErrorCode);
+                    }
+                    Check(badKindFailed, "Save with AdapterKind='autocad' rejected by CHECK");
+                    Check(repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult().Status == PilAdapterStatuses.Active, "Existing row still Active after failed Upsert rollback");
+
+                    // New row with invalid AdapterKind rejected
+                    bool newBadKind = false;
+                    try
+                    {
+                        repo.SaveAdapterAsync(new PilAdapterRecord
+                        {
+                            AdapterId = NewLowerGuid(), AdapterKind = "solidworks2019", Status = PilAdapterStatuses.Active,
+                            CreatedUtc = "2026-12-28T12:00:00.0000000Z", UpdatedUtc = "2026-12-28T12:00:00.0000000Z"
+                        }, TestTimeoutToken()).GetAwaiter().GetResult();
+                    }
+                    catch (SqliteException) { newBadKind = true; }
+                    Check(newBadKind, "Insert of new row with wrong AdapterKind rejected by CHECK");
+
+                    // Invalid Status via both SetStatus and Save -> rejected and rolled back
+                    bool badStatusSet = false;
+                    try
+                    {
+                        repo.SetAdapterStatusAsync(id, "Pending", TestTimeoutToken()).GetAwaiter().GetResult();
+                    }
+                    catch (SqliteException ex)
+                    {
+                        badStatusSet = true;
+                        Check(ex.SqliteErrorCode == 19, "Invalid Status update raises SQLITE_CONSTRAINT (19), got " + ex.SqliteErrorCode);
+                    }
+                    Check(badStatusSet, "SetStatus to 'Pending' rejected by CHECK");
+                    Check(repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult().Status == PilAdapterStatuses.Active, "Status unchanged after rejected invalid SetStatus (transaction rolled back)");
+
+                    bool badStatusSave = false;
+                    try
+                    {
+                        repo.SaveAdapterAsync(new PilAdapterRecord
+                        {
+                            AdapterId = id, AdapterKind = "solidworks", Status = "Suspended",
+                            CreatedUtc = "2026-12-28T12:00:00.0000000Z", UpdatedUtc = "2026-12-28T12:00:00.0000000Z"
+                        }, TestTimeoutToken()).GetAwaiter().GetResult();
+                    }
+                    catch (SqliteException) { badStatusSave = true; }
+                    Check(badStatusSave, "Save with Status='Suspended' rejected by CHECK");
+                    Check(repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult().Status == PilAdapterStatuses.Active, "Row still Active after rejected invalid Status save");
+
+                    // Null AdapterKind (NOT NULL constraint) also rejected
+                    bool nullKindFailed = false;
+                    try
+                    {
+                        repo.SaveAdapterAsync(new PilAdapterRecord { AdapterId = NewLowerGuid(), AdapterKind = null, Status = PilAdapterStatuses.Active, CreatedUtc = "t", UpdatedUtc = "t" }, TestTimeoutToken()).GetAwaiter().GetResult();
+                    }
+                    catch (SqliteException ex) { nullKindFailed = ex.SqliteErrorCode == 19; }
+                    Check(nullKindFailed, "Null AdapterKind rejected by NOT NULL constraint");
+
+                    // Adapter table contains ONLY the 5 allowed fields — no secret can be stored by schema or repository
+                    string[] colNames = { "AdapterId", "AdapterKind", "Status", "CreatedUtc", "UpdatedUtc" };
+                    using (var conn = new SqliteConnection("Data Source=" + temp.DatabasePath))
+                    {
+                        conn.Open();
+                        using (var cmd = conn.CreateCommand())
+                        {
+                            cmd.CommandText = "SELECT COUNT(*) FROM PilAdapters;";
+                            Check(Convert.ToInt64(cmd.ExecuteScalar()) == 1, "Exactly 1 valid row remains after all rejected attempts");
+                        }
+                    }
+                    var checkRec = repo.GetAdapterAsync(id, TestTimeoutToken()).GetAwaiter().GetResult();
+                    Check(checkRec.AdapterId == id && checkRec.AdapterKind == "solidworks" && checkRec.Status == PilAdapterStatuses.Active, "Final record fields clean and intact");
                 }
             });
         }

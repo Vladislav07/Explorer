@@ -7,7 +7,7 @@ namespace SolidPilot.ApplicationHost.Persistence
 {
     public sealed class SchemaMigrator
     {
-        public const int CurrentSchemaVersion = 1;
+        public const int CurrentSchemaVersion = 2;
 
         public async Task<int> MigrateAsync(SqliteConnection conn, CancellationToken cancellationToken)
         {
@@ -51,6 +51,31 @@ namespace SolidPilot.ApplicationHost.Persistence
                     }
 
                     version = 1;
+                }
+                else if (version == 1)
+                {
+                    using (var tx = conn.BeginTransaction(false))
+                    {
+                        try
+                        {
+                            await ApplyVersion2Async(conn, tx, cancellationToken).ConfigureAwait(false);
+                            using (var pragma = conn.CreateCommand())
+                            {
+                                pragma.Transaction = tx;
+                                pragma.CommandText = "PRAGMA user_version = 2;";
+                                await pragma.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                            }
+
+                            tx.Commit();
+                        }
+                        catch
+                        {
+                            try { tx.Rollback(); } catch { }
+                            throw;
+                        }
+                    }
+
+                    version = 2;
                 }
                 else
                 {
@@ -117,6 +142,29 @@ namespace SolidPilot.ApplicationHost.Persistence
                     cmd.CommandText = sql;
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
+            }
+        }
+
+        // Foundation V1 G-3 (F.5.1): single table PilAdapters with exactly 5 columns and no extra indexes.
+        // PilOperations is intentionally not created in Foundation V1 (deferred by OQ-V1-02).
+        private static async Task ApplyVersion2Async(
+            SqliteConnection conn,
+            SqliteTransaction tx,
+            CancellationToken cancellationToken)
+        {
+            const string sql = @"CREATE TABLE PilAdapters (
+                AdapterId TEXT NOT NULL PRIMARY KEY,
+                AdapterKind TEXT NOT NULL CHECK (AdapterKind = 'solidworks'),
+                Status TEXT NOT NULL CHECK (Status IN ('Active', 'Revoked')),
+                CreatedUtc TEXT NOT NULL,
+                UpdatedUtc TEXT NOT NULL
+            );";
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = sql;
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
     }

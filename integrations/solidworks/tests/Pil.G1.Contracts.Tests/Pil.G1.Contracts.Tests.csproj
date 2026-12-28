@@ -13,6 +13,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\..\src\SolidPilot.Contracts\SolidPilot.Contracts.csproj" />
     <ProjectReference Include="..\..\..\..\src\SolidPilot.Core\SolidPilot.Core.csproj" />
+    <ProjectReference Include="..\..\..\..\src\SolidPilot.ApplicationHost\SolidPilot.ApplicationHost.csproj" />
   </ItemGroup>
 
 </Project>
