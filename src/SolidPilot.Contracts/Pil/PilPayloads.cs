@@ -12,7 +12,8 @@ namespace SolidPilot.Contracts.Pil
         [DataMember(Order = 2, IsRequired = true)]
         public string AdapterInstanceId { get; set; }
 
-        [DataMember(Order = 3, IsRequired = true)]
+        // Optional at G-1 per plan line 909 (nonce presence depends on future crypto variant, OQ-V1-03); not required until protocol selection.
+        [DataMember(Order = 3, EmitDefaultValue = false)]
         public string ClientNonce { get; set; }
 
         [DataMember(Order = 4, EmitDefaultValue = false)]
@@ -31,7 +32,8 @@ namespace SolidPilot.Contracts.Pil
         [DataMember(Order = 1, IsRequired = true)]
         public string AdapterInstanceId { get; set; }
 
-        [DataMember(Order = 2, IsRequired = true)]
+        // Optional at G-1 per plan line 909; presence/requiredness decided with the crypto handshake protocol.
+        [DataMember(Order = 2, EmitDefaultValue = false)]
         public string ServerNonce { get; set; }
 
         [DataMember(Order = 3, EmitDefaultValue = false)]
@@ -44,7 +46,8 @@ namespace SolidPilot.Contracts.Pil
         [DataMember(Order = 1, IsRequired = true)]
         public string AdapterInstanceId { get; set; }
 
-        [DataMember(Order = 2, IsRequired = true)]
+        // Optional at G-1 per plan line 909; proof requirement enforced only after auth protocol is chosen (G-4/G-5).
+        [DataMember(Order = 2, EmitDefaultValue = false)]
         public string ClientProof { get; set; }
 
         // Optional PairingGrant: carried only during initial pairing redemption per approved protocol; never logged.

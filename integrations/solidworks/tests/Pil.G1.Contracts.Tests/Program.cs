@@ -38,6 +38,7 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("7. PilMessageCodec independence and negative validation", TestCodecIndependenceAndValidation);
             RunGroup("8. Framing IpcFraming in-memory cases (partial, EOF, oversize, version, payload mismatch)", TestFramingCases);
             RunGroup("9. Review remarks: required fields, canonical GUIDs, optional Capabilities", TestReviewRemarksGroup);
+            RunGroup("10. Nonce/proof optional at G-1 per plan line 909", TestOptionalNonceProofGroup);
 
             Console.WriteLine("=====================================================");
             Console.WriteLine(string.Format("SUMMARY: Passed = {0}, Failed = {1}, Total = {2}", _passedCount, _failedCount, _passedCount + _failedCount));
@@ -902,9 +903,9 @@ namespace Pil.G1.Contracts.Tests
 
         private static readonly Dictionary<Type, string[]> ExpectedRequiredFields = new Dictionary<Type, string[]>
         {
-            { typeof(PilHelloPayload), new[] { "AdapterKind", "AdapterInstanceId", "ClientNonce" } },
-            { typeof(PilChallengePayload), new[] { "AdapterInstanceId", "ServerNonce" } },
-            { typeof(PilAuthResponsePayload), new[] { "AdapterInstanceId", "ClientProof" } },
+            { typeof(PilHelloPayload), new[] { "AdapterKind", "AdapterInstanceId" } },
+            { typeof(PilChallengePayload), new[] { "AdapterInstanceId" } },
+            { typeof(PilAuthResponsePayload), new[] { "AdapterInstanceId" } },
             { typeof(PilAuthResultPayload), new[] { "Success", "AdapterInstanceId", "State" } },
             { typeof(AdapterRegistrationPayload), new[] { "AdapterId", "AdapterInstanceId", "AdapterKind", "ContractVersion", "BridgeInstanceId" } },
             { typeof(AdapterRegistrationResultPayload), new[] { "Accepted", "AdapterId", "AdapterInstanceId", "State" } },
@@ -1078,7 +1079,7 @@ namespace Pil.G1.Contracts.Tests
 
         private static void TestReviewRemarksGroup()
         {
-            RunTest("DataMember IsRequired and EmitDefaultValue match C.3 required vs optional split for all 14 DTOs", () =>
+            RunTest("DataMember IsRequired and EmitDefaultValue match C.3 required vs optional split (with line 909 nonce/proof exception) for all 14 DTOs", () =>
             {
                 Check(ExpectedRequiredFields.Count == 14, "Expected required map has 14 entries");
                 foreach (var kv in ExpectedRequiredFields)
@@ -1102,7 +1103,7 @@ namespace Pil.G1.Contracts.Tests
                         }
                     }
                     Check(actualReq.Count == expectedReq.Length && new HashSet<string>(expectedReq).SetEquals(actualReq),
-                        t.Name + " required fields match C.3 expected list (actual: " + string.Join(",", actualReq) + ")");
+                        t.Name + " required fields match expected list (C.3 as adjusted by line 909 for nonce/proof; actual: " + string.Join(",", actualReq) + ")");
                 }
             });
 
@@ -1133,7 +1134,7 @@ namespace Pil.G1.Contracts.Tests
                         cases += 2;
                     }
                 }
-                Check(cases == 82, "Expected 82 missing-field cases executed, got " + cases);
+                Check(cases == 76, "Expected 76 missing-field cases executed, got " + cases);
             });
 
             RunTest("Explicit false and 0 values for required non-string fields are accepted when present", () =>
@@ -1170,7 +1171,7 @@ namespace Pil.G1.Contracts.Tests
                         cases += 3;
                     }
                 }
-                Check(cases == 108, "Expected 108 null/empty/whitespace cases, got " + cases);
+                Check(cases == 99, "Expected 99 null/empty/whitespace cases, got " + cases);
             });
 
             RunTest("GUID fields reject non-GUID, uppercase, N/B/P formats and padded strings; accept canonical lowercase", () =>
@@ -1295,6 +1296,173 @@ namespace Pil.G1.Contracts.Tests
                         CompareDtoFields(full, received, label + " optional-populated");
                     });
                 }
+            });
+        }
+
+        private static void TestOptionalNonceProofGroup()
+        {
+            RunTest("Nonce/proof fields are optional DataMembers with unchanged Order and no default value", () =>
+            {
+                string[] names = { "ClientNonce", "ServerNonce", "ClientProof" };
+                Type[] types = { typeof(PilHelloPayload), typeof(PilChallengePayload), typeof(PilAuthResponsePayload) };
+                int[] orders = { 3, 2, 2 };
+                for (int i = 0; i < 3; i++)
+                {
+                    var dm = (DataMemberAttribute)types[i].GetProperty(names[i]).GetCustomAttribute(typeof(DataMemberAttribute));
+                    Check(dm != null, types[i].Name + "." + names[i] + " has DataMember");
+                    Check(!dm.IsRequired, types[i].Name + "." + names[i] + " IsRequired == false");
+                    Check(!dm.EmitDefaultValue, types[i].Name + "." + names[i] + " EmitDefaultValue == false (optional convention, omitted when null)");
+                    Check(dm.Order == orders[i], types[i].Name + "." + names[i] + " Order unchanged (" + orders[i] + ")");
+                }
+                Check(new PilHelloPayload().ClientNonce == null, "ClientNonce default is null (no fake nonce)");
+                Check(new PilChallengePayload().ServerNonce == null, "ServerNonce default is null (no fake nonce)");
+                Check(new PilAuthResponsePayload().ClientProof == null, "ClientProof default is null (no fake proof)");
+            });
+
+            RunTest("PilHello without ClientNonce deserializes (omitted key and explicit null)", () =>
+            {
+                string guid = NewLowerGuid();
+                var direct = new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = guid };
+                string json = SerializeDtoJson(direct);
+                Check(!json.Contains("\"ClientNonce\""), "ClientNonce key omitted from JSON when null");
+
+                var omitted = PilMessageCodec.GetPayload<PilHelloPayload>(RawEnvelope(PilMessageTypes.PilHello, json));
+                Check(omitted.ClientNonce == null && omitted.AdapterKind == "solidworks" && omitted.AdapterInstanceId == guid, "PilHello without ClientNonce accepted and fields intact");
+
+                string nullJson = MutateJsonField(direct, "ClientNonce", obj => { obj["ClientNonce"] = null; return null; });
+                Check(JsonNode.Parse(nullJson).AsObject().ContainsKey("ClientNonce"), "Explicit null ClientNonce key present in JSON");
+                var withNull = PilMessageCodec.GetPayload<PilHelloPayload>(RawEnvelope(PilMessageTypes.PilHello, nullJson));
+                Check(withNull.ClientNonce == null && withNull.AdapterInstanceId == guid, "PilHello with explicit ClientNonce=null accepted");
+
+                var viaEnvelope = PilMessageCodec.GetPayload<PilHelloPayload>(PilMessageCodec.DecodeEnvelope(PilMessageCodec.Encode(PilMessageCodec.Create(PilMessageTypes.PilHello, guid, direct))));
+                Check(viaEnvelope.ClientNonce == null && viaEnvelope.AdapterInstanceId == guid, "PilHello nonce-less round-trip via Create/Encode/DecodeEnvelope");
+            });
+
+            RunTest("PilChallenge without ServerNonce deserializes (omitted key and explicit null)", () =>
+            {
+                string guid = NewLowerGuid();
+                var direct = new PilChallengePayload { AdapterInstanceId = guid };
+                string json = SerializeDtoJson(direct);
+                Check(!json.Contains("\"ServerNonce\""), "ServerNonce key omitted from JSON when null");
+
+                var omitted = PilMessageCodec.GetPayload<PilChallengePayload>(RawEnvelope(PilMessageTypes.PilChallenge, json));
+                Check(omitted.ServerNonce == null && omitted.AdapterInstanceId == guid, "PilChallenge without ServerNonce accepted and AdapterInstanceId intact");
+
+                string nullJson = MutateJsonField(direct, "ServerNonce", obj => { obj["ServerNonce"] = null; return null; });
+                var withNull = PilMessageCodec.GetPayload<PilChallengePayload>(RawEnvelope(PilMessageTypes.PilChallenge, nullJson));
+                Check(withNull.ServerNonce == null && withNull.AdapterInstanceId == guid, "PilChallenge with explicit ServerNonce=null accepted");
+
+                var viaEnvelope = PilMessageCodec.GetPayload<PilChallengePayload>(PilMessageCodec.DecodeEnvelope(PilMessageCodec.Encode(PilMessageCodec.Create(PilMessageTypes.PilChallenge, guid, direct))));
+                Check(viaEnvelope.ServerNonce == null && viaEnvelope.AdapterInstanceId == guid, "PilChallenge nonce-less round-trip via Create/Encode/DecodeEnvelope");
+            });
+
+            RunTest("PilAuthResponse without ClientProof deserializes (omitted key and explicit null)", () =>
+            {
+                string guid = NewLowerGuid();
+                var direct = new PilAuthResponsePayload { AdapterInstanceId = guid, PairingGrant = "one-time-grant-token" };
+                string json = SerializeDtoJson(direct);
+                Check(!json.Contains("\"ClientProof\""), "ClientProof key omitted from JSON when null");
+
+                var omitted = PilMessageCodec.GetPayload<PilAuthResponsePayload>(RawEnvelope(PilMessageTypes.PilAuthResponse, json));
+                Check(omitted.ClientProof == null && omitted.AdapterInstanceId == guid && omitted.PairingGrant == "one-time-grant-token", "PilAuthResponse without ClientProof accepted, PairingGrant preserved");
+
+                string nullJson = MutateJsonField(direct, "ClientProof", obj => { obj["ClientProof"] = null; return null; });
+                var withNull = PilMessageCodec.GetPayload<PilAuthResponsePayload>(RawEnvelope(PilMessageTypes.PilAuthResponse, nullJson));
+                Check(withNull.ClientProof == null && withNull.AdapterInstanceId == guid, "PilAuthResponse with explicit ClientProof=null accepted");
+
+                var viaEnvelope = PilMessageCodec.GetPayload<PilAuthResponsePayload>(PilMessageCodec.DecodeEnvelope(PilMessageCodec.Encode(PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, guid, direct))));
+                Check(viaEnvelope.ClientProof == null && viaEnvelope.PairingGrant == "one-time-grant-token", "PilAuthResponse proof-less round-trip via Create/Encode/DecodeEnvelope");
+            });
+
+            RunTest("Provided ClientNonce, ServerNonce, ClientProof values are preserved (not format-checked at G-1)", () =>
+            {
+                string guid = NewLowerGuid();
+                var h = PilMessageCodec.GetPayload<PilHelloPayload>(PilMessageCodec.DecodeEnvelope(PilMessageCodec.Encode(PilMessageCodec.Create(PilMessageTypes.PilHello, guid,
+                    new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = guid, ClientNonce = "bm9uY2UtdmFsdWU=" }))));
+                Check(h.ClientNonce == "bm9uY2UtdmFsdWU=", "ClientNonce value preserved");
+
+                var h2 = PilMessageCodec.GetPayload<PilHelloPayload>(RawEnvelope(PilMessageTypes.PilHello,
+                    MutateJsonField(new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = guid }, "ClientNonce", obj => { obj["ClientNonce"] = RichText; return null; })));
+                Check(h2.ClientNonce == RichText, "ClientNonce arbitrary string (non-GUID) preserved");
+
+                var c = PilMessageCodec.GetPayload<PilChallengePayload>(PilMessageCodec.DecodeEnvelope(PilMessageCodec.Encode(PilMessageCodec.Create(PilMessageTypes.PilChallenge, guid,
+                    new PilChallengePayload { AdapterInstanceId = guid, ServerNonce = "c2VydmVyLW5vbmNl" }))));
+                Check(c.ServerNonce == "c2VydmVyLW5vbmNl", "ServerNonce value preserved");
+
+                var r = PilMessageCodec.GetPayload<PilAuthResponsePayload>(PilMessageCodec.DecodeEnvelope(PilMessageCodec.Encode(PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, guid,
+                    new PilAuthResponsePayload { AdapterInstanceId = guid, ClientProof = "client-proof-value" }))));
+                Check(r.ClientProof == "client-proof-value", "ClientProof value preserved");
+            });
+
+            RunTest("Base required fields still rejected when nonce/proof are absent", () =>
+            {
+                string guid = NewLowerGuid();
+
+                // PilHello base fields without ClientNonce
+                foreach (string field in new[] { "AdapterKind", "AdapterInstanceId" })
+                {
+                    string json = MutateJsonField(new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = guid }, field, obj => { obj.Remove(field); return null; });
+                    AssertRejectedInvalidPayload(PilMessageTypes.PilHello, json, "PilHello missing base field (no nonce) " + field);
+                }
+                foreach (string bad in new[] { null, "", "   " })
+                {
+                    string json = MutateJsonField(new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = guid }, "AdapterKind", obj => { obj["AdapterKind"] = bad; return null; });
+                    AssertRejectedInvalidPayload(PilMessageTypes.PilHello, json, "PilHello empty/null AdapterKind rejected without nonce");
+                }
+
+                // PilChallenge base field without ServerNonce
+                string chMissingId = MutateJsonField(new PilChallengePayload { AdapterInstanceId = guid }, "AdapterInstanceId", obj => { obj.Remove("AdapterInstanceId"); return null; });
+                AssertRejectedInvalidPayload(PilMessageTypes.PilChallenge, chMissingId, "PilChallenge missing AdapterInstanceId (no ServerNonce)");
+
+                // PilAuthResponse base field without ClientProof
+                string arMissingId = MutateJsonField(new PilAuthResponsePayload { AdapterInstanceId = guid }, "AdapterInstanceId", obj => { obj.Remove("AdapterInstanceId"); return null; });
+                AssertRejectedInvalidPayload(PilMessageTypes.PilAuthResponse, arMissingId, "PilAuthResponse missing AdapterInstanceId (no ClientProof)");
+
+                // Nonce/proof present as null or empty also do not mask broken base fields, and optional GUID validation still applies
+                string badOptGuid = MutateJsonField(new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = guid }, "AdapterId", obj => { obj["AdapterId"] = "NOT-A-GUID"; return null; });
+                AssertRejectedInvalidPayload(PilMessageTypes.PilHello, badOptGuid, "Optional AdapterId non-GUID still rejected on PilHello without ClientNonce");
+            });
+
+            RunTest("Required GUID validation unchanged when nonce/proof omitted; canonical lowercase accepted", () =>
+            {
+                string guid = NewLowerGuid();
+                string[] badGuids = { "not-a-guid", guid.ToUpperInvariant(), Guid.Parse(guid).ToString("N"), "", "   ", null, " " + guid };
+                foreach (string bad in badGuids)
+                {
+                    string b = bad;
+                    AssertRejectedInvalidPayload(PilMessageTypes.PilHello,
+                        MutateJsonField(new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = guid }, "AdapterInstanceId", obj => { obj["AdapterInstanceId"] = b; return null; }),
+                        "PilHello (no ClientNonce) bad AdapterInstanceId rejected");
+                    AssertRejectedInvalidPayload(PilMessageTypes.PilChallenge,
+                        MutateJsonField(new PilChallengePayload { AdapterInstanceId = guid }, "AdapterInstanceId", obj => { obj["AdapterInstanceId"] = b; return null; }),
+                        "PilChallenge (no ServerNonce) bad AdapterInstanceId rejected");
+                    AssertRejectedInvalidPayload(PilMessageTypes.PilAuthResponse,
+                        MutateJsonField(new PilAuthResponsePayload { AdapterInstanceId = guid }, "AdapterInstanceId", obj => { obj["AdapterInstanceId"] = b; return null; }),
+                        "PilAuthResponse (no ClientProof) bad AdapterInstanceId rejected");
+                }
+
+                var okH = PilMessageCodec.GetPayload<PilHelloPayload>(RawEnvelope(PilMessageTypes.PilHello, "{\"AdapterKind\":\"solidworks\",\"AdapterInstanceId\":\"" + guid + "\"}"));
+                Check(okH.AdapterInstanceId == guid && okH.ClientNonce == null, "Minimal raw JSON without ClientNonce (only C.3 base fields) accepted");
+            });
+
+            RunTest("Other DTO validation does not regress (GUID rules, required strings, envelope checks)", () =>
+            {
+                AssertRejectedInvalidPayload(PilMessageTypes.PilGetCadStatus,
+                    "{\"OperationId\":\"bad-guid\",\"IncludeActiveDocument\":true}", "Other DTO PilGetCadStatusRequest bad GUID still rejected");
+                AssertRejectedInvalidPayload(PilMessageTypes.PilGetCadStatus,
+                    "{\"OperationId\":\"" + NewLowerGuid() + "\"}", "Other DTO missing IncludeActiveDocument still rejected");
+                AssertRejectedInvalidPayload(PilMessageTypes.PilError,
+                    "{\"ErrorCode\":\"InvalidPayload\",\"Message\":\"\"}", "PilError empty Message still rejected");
+                AssertRejectedInvalidPayload(PilMessageTypes.AdapterRegistration,
+                    "{\"AdapterId\":\"" + NewLowerGuid() + "\",\"AdapterInstanceId\":\"" + NewLowerGuid() + "\",\"AdapterKind\":\"solidworks\",\"ContractVersion\":1}", "AdapterRegistration missing BridgeInstanceId still rejected");
+
+                // MessageType vs DTO mismatch and envelope checks
+                var mismatchEnv = RawEnvelope(PilMessageTypes.PilChallenge, "{\"AdapterInstanceId\":\"" + NewLowerGuid() + "\"}");
+                AssertThrowsCode(PilErrorCodes.PayloadTypeMismatch, () => PilMessageCodec.GetPayload<PilHelloPayload>(mismatchEnv), "GetPayload<T> mismatch still rejected when nonce omitted");
+
+                var badVer = RawEnvelope(PilMessageTypes.PilChallenge, "{\"AdapterInstanceId\":\"" + NewLowerGuid() + "\"}");
+                badVer.ProtocolVersion = PilProtocol.ProtocolVersion + 99;
+                AssertThrowsCode(PilErrorCodes.UnsupportedProtocolVersion, () => PilMessageCodec.GetPayload<PilChallengePayload>(badVer), "Envelope ProtocolVersion check still applies");
             });
         }
 

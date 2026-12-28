@@ -15,6 +15,7 @@ namespace SolidPilot.Contracts.Pil
     /// and DataContractJsonSerializer handles concrete payloads as UTF-8 without BOM.
     /// Required field presence is enforced by DataMember(IsRequired = true) during deserialization,
     /// and semantic non-empty/GUID checks are explicitly applied to the deserialized result.
+    /// Handshake nonce/proof fields stay optional at G-1 per plan line 909 until the crypto protocol is chosen.
     /// </summary>
     public static class PilMessageCodec
     {
@@ -174,19 +175,16 @@ namespace SolidPilot.Contracts.Pil
             {
                 RequireNonEmptyString(hello.AdapterKind, "AdapterKind");
                 RequireCanonicalGuid(hello.AdapterInstanceId, "AdapterInstanceId");
-                RequireNonEmptyString(hello.ClientNonce, "ClientNonce");
                 ValidateOptionalGuid(hello.AdapterId, "AdapterId");
                 ValidateOptionalGuid(hello.BridgeInstanceId, "BridgeInstanceId");
             }
             else if (payload is PilChallengePayload challenge)
             {
                 RequireCanonicalGuid(challenge.AdapterInstanceId, "AdapterInstanceId");
-                RequireNonEmptyString(challenge.ServerNonce, "ServerNonce");
             }
             else if (payload is PilAuthResponsePayload authResponse)
             {
                 RequireCanonicalGuid(authResponse.AdapterInstanceId, "AdapterInstanceId");
-                RequireNonEmptyString(authResponse.ClientProof, "ClientProof");
             }
             else if (payload is PilAuthResultPayload authResult)
             {
