@@ -82,6 +82,7 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("20. G-4 Real SQLite repository Fail-Closed for Ready (isolated temp DBs)", TestG4SqliteTrustFailClosedGroup);
             RunGroup("21. G-4 Real child ApplicationHost process, UI pipe isolation and L-Bridge-A lifecycle", TestG4ChildHostProcessGroup);
             RunGroup("22. G-4 E2E Host<->AddIn HKDF/HMAC, strict replay sequence and opaque Bridge relay", TestG4EndToEndSecurityGroup);
+            RunGroup("23. G-4 final crypto fix: HKDF Bridge/context binding and strict sequence boundary refusal", TestG4FinalCryptoBoundaryGroup);
 
             // Restore environment and verify the user's real DB (if any) was never modified.
             Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);
@@ -3018,7 +3019,7 @@ namespace Pil.G1.Contracts.Tests
                             sharedSecret,
                             PilCryptoPrimitives.DecodeNonce32(hello.ClientNonce),
                             PilCryptoPrimitives.DecodeNonce32(challenge.ServerNonce),
-                            adapterId, instanceId,
+                            adapterId, instanceId, bridgeInstanceId, contextId,
                             out h2a, out a2h);
                         Endpoint = PilEndToEndEndpoint.CreateForAddIn(h2a, a2h);
                     }
@@ -3320,25 +3321,25 @@ namespace Pil.G1.Contracts.Tests
                 // HKDF-SHA256 directional keys: IKM = shared secret (verified!), salt = nonces hash, distinct per direction
                 byte[] cn32 = PilCryptoPrimitives.DecodeNonce32(cn), sn32 = PilCryptoPrimitives.DecodeNonce32(sn);
                 byte[] kH2A_1, kA2H_1, kH2A_2, kA2H_2;
-                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, aid, iid, out kH2A_1, out kA2H_1);
-                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, aid, iid, out kH2A_2, out kA2H_2);
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, aid, iid, bid, ctx, out kH2A_1, out kA2H_1);
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, aid, iid, bid, ctx, out kH2A_2, out kA2H_2);
                 Check(kH2A_1.Length == 32 && kA2H_1.Length == 32, "Both directional keys are 32 bytes");
-                Check(kH2A_1.SequenceEqual(kH2A_2) && kA2H_1.SequenceEqual(kA2H_2), "Directional keys deterministic for same secret/nonces/IDs");
+                Check(kH2A_1.SequenceEqual(kH2A_2) && kA2H_1.SequenceEqual(kA2H_2), "Directional keys deterministic for same secret/nonces/IDs/context");
                 Check(!kH2A_1.SequenceEqual(kA2H_1), "K_HostToAddIn != K_AddInToHost (keys separated by direction, never one key for both)");
 
                 byte[] otherSecret = PilTestSecretFixture.GenerateRandomSecret32();
                 byte[] kH2A_other, kA2H_other;
-                PilCryptoPrimitives.DeriveDirectionalSessionKeys(otherSecret, cn32, sn32, aid, iid, out kH2A_other, out kA2H_other);
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(otherSecret, cn32, sn32, aid, iid, bid, ctx, out kH2A_other, out kA2H_other);
                 Check(!kH2A_1.SequenceEqual(kH2A_other) && !kA2H_1.SequenceEqual(kA2H_other),
                     "Shared Adapter secret (IKM) REALLY participates: changing secret changes BOTH directional keys");
 
                 byte[] kH2A_nonceChanged, kA2H_nonceChanged;
-                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, PilCryptoPrimitives.DecodeNonce32(PilCryptoPrimitives.GenerateBase64UrlRandom32()), aid, iid, out kH2A_nonceChanged, out kA2H_nonceChanged);
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, PilCryptoPrimitives.DecodeNonce32(PilCryptoPrimitives.GenerateBase64UrlRandom32()), aid, iid, bid, ctx, out kH2A_nonceChanged, out kA2H_nonceChanged);
                 Check(!kH2A_1.SequenceEqual(kH2A_nonceChanged), "Fresh ServerNonce (salt/context) also separates session keys across sessions");
 
                 byte[] kH2A_otherAdapter, kA2H_otherAdapter;
-                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, NewLowerGuid(), iid, out kH2A_otherAdapter, out kA2H_otherAdapter);
-                Check(!kH2A_1.SequenceEqual(kH2A_otherAdapter), "HKDF key context binds AdapterId and session context");
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, NewLowerGuid(), iid, bid, ctx, out kH2A_otherAdapter, out kA2H_otherAdapter);
+                Check(!kH2A_1.SequenceEqual(kH2A_otherAdapter), "HKDF key context binds AdapterId");
             });
 
             RunTest("Strict monotonic 64-bit sequence model: separate per direction, repeated/smaller rejected", () =>
@@ -4666,9 +4667,10 @@ namespace Pil.G1.Contracts.Tests
             return f;
         }
 
-        private static void DerivePairForTest(out byte[] h2a, out byte[] a2h, byte[] secret, string cnB64, string snB64, string aid, string iid)
+        private static void DerivePairForTest(out byte[] h2a, out byte[] a2h, byte[] secret, string cnB64, string snB64, string aid, string iid, string bridgeId = null, string contextId = null)
         {
-            PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, PilCryptoPrimitives.DecodeNonce32(cnB64), PilCryptoPrimitives.DecodeNonce32(snB64), aid, iid, out h2a, out a2h);
+            PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, PilCryptoPrimitives.DecodeNonce32(cnB64), PilCryptoPrimitives.DecodeNonce32(snB64), aid, iid,
+                bridgeId ?? "11111111-1111-1111-1111-111111111111", contextId ?? "default-test-context-id", out h2a, out a2h);
         }
 
         private static void TestG4EndToEndSecurityGroup()
@@ -4902,7 +4904,7 @@ namespace Pil.G1.Contracts.Tests
                     chain.Handshake();
                     chain.RegisterReady();
                     byte[] sessionAddInKey, dummyH2a;
-                    DerivePairForTest(out dummyH2a, out sessionAddInKey, chain.SharedSecret, chain.AddIn.LastClientNonce, chain.AddIn.LastServerNonce, chain.AdapterId, chain.InstanceId);
+                    DerivePairForTest(out dummyH2a, out sessionAddInKey, chain.SharedSecret, chain.AddIn.LastClientNonce, chain.AddIn.LastServerNonce, chain.AdapterId, chain.InstanceId, chain.BridgeInstanceId, chain.AddIn.LastHandshakeContextId);
 
                     // Build a protected inner AdapterConnectionState frame with seq = current AddIn outbound + 5 (valid MAC via helper using derived key + exact outer fields)
                     long nextSeq = chain.AddIn.Endpoint.LastSentSequence + 5; // gap forward allowed
@@ -4925,17 +4927,20 @@ namespace Pil.G1.Contracts.Tests
             // 11. Sequence counter overflow/exhaustion -> session terminates with refusal, overflow never happens.
             RunTest("11. Sequence overflow / exhaustion refuses further messages and terminates session", () =>
             {
-                // Guard unit behavior at boundary long.MaxValue
+                // Guard unit behavior at strict boundary: last ordinary sequence is long.MaxValue - 1, boundary MaxValue never emitted/accepted
                 var g = new PilSessionSequenceGuard("Outbound");
-                SetPrivateField(g, "_nextOutboundSequence", long.MaxValue - 1);
+                SetPrivateField(g, "_nextOutboundSequence", long.MaxValue - 2);
                 long sLast;
-                Check(g.TryNextOutbound(out sLast) && sLast == long.MaxValue, "Sequence long.MaxValue emitted once");
+                Check(g.TryNextOutbound(out sLast) && sLast == long.MaxValue - 1 && sLast == PilSessionSequenceGuard.MaxNormalSequence, "Last normal sequence long.MaxValue-1 emitted once");
                 long sOver;
-                Check(!g.TryNextOutbound(out sOver) && sOver == 0 && g.IsOutboundExhausted, "Next outbound sequence overflows: TryNextOutbound returns false without overflow");
+                Check(!g.TryNextOutbound(out sOver) && sOver == 0 && g.IsOutboundExhausted && sLast != long.MaxValue, "Boundary long.MaxValue NEVER emitted: TryNextOutbound refuses without overflow");
 
                 var gIn = new PilSessionSequenceGuard("Inbound");
-                Check(gIn.TryAcceptInbound(long.MaxValue), "Inbound long.MaxValue accepted once and marks exhausted");
-                Check(!gIn.TryAcceptInbound(1) && !gIn.TryAcceptInbound(long.MinValue) && gIn.IsInboundExhausted, "Inbound exhausted guard rejects further sequences");
+                Check(gIn.TryAcceptInbound(long.MaxValue - 1), "Last normal inbound sequence long.MaxValue-1 accepted");
+                var gInBoundary = new PilSessionSequenceGuard("InboundBoundary");
+                Check(!gInBoundary.TryAcceptInbound(long.MaxValue) && gInBoundary.IsInboundExhausted && gInBoundary.LastInboundSequence == 0,
+                    "Boundary inbound long.MaxValue REFUSED immediately as exhaustion (not applied as normal sequence)");
+                Check(!gIn.TryAcceptInbound(long.MaxValue) && gIn.IsInboundExhausted, "Inbound guard refuses boundary long.MaxValue after MaxValue-1 and marks exhausted");
 
                 // Real session outbound exhaustion via endpoint internal send guard seeded at long.MaxValue: next command terminates session with refusal.
                 using (var chain = E2EChainContext.Open())
@@ -5038,6 +5043,197 @@ namespace Pil.G1.Contracts.Tests
                 Check(!h1.SequenceEqual(h2) && !a1.SequenceEqual(a2), "New session nonces produce fresh independent directional keys under same Adapter secret");
             });
         }
+
+        private static void TestG4FinalCryptoBoundaryGroup()
+        {
+            RunTest("HKDF: identical keys derived independently on Host and AddIn live session (BridgeInstanceId + handshakeContextId bound)", () =>
+            {
+                using (var chain = E2EChainContext.Open())
+                {
+                    IpcEnvelope a = chain.Handshake();
+                    Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(a).Success, "Handshake succeeded over opaque Bridge");
+
+                    PilBridgeSession hostSession = chain.HostServer.LastSession;
+                    Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Authenticated, 2000), "Host session Authenticated and derived keys");
+
+                    // Host-derived keys from live session endpoint (via private reflection for test verification)
+                    object hostEndpoint = GetPrivateField(hostSession, "_endToEnd");
+                    byte[] hostSendKey = (byte[])GetPrivateField(hostEndpoint, "_sendKey");
+                    byte[] hostReceiveKey = (byte[])GetPrivateField(hostEndpoint, "_receiveKey");
+
+                    // Expected AddIn-derived keys computed from AddIn's own observed handshake values
+                    byte[] expectedH2A, expectedA2H;
+                    DerivePairForTest(out expectedH2A, out expectedA2H, chain.SharedSecret, chain.AddIn.LastClientNonce, chain.AddIn.LastServerNonce,
+                        chain.AdapterId, chain.InstanceId, chain.BridgeInstanceId, chain.AddIn.LastHandshakeContextId);
+
+                    byte[] addInSendKey = (byte[])GetPrivateField(chain.AddIn.Endpoint, "_sendKey");
+                    byte[] addInReceiveKey = (byte[])GetPrivateField(chain.AddIn.Endpoint, "_receiveKey");
+
+                    Check(hostSendKey.SequenceEqual(expectedH2A) && hostReceiveKey.SequenceEqual(expectedA2H),
+                        "Host live session derived exact K_HostToAddIn and K_AddInToHost with BridgeInstanceId and handshakeContextId");
+                    Check(hostSendKey.SequenceEqual(addInReceiveKey) && hostReceiveKey.SequenceEqual(addInSendKey),
+                        "Host send key == AddIn receive key AND Host receive key == AddIn send key (identical derivation on both endpoints)");
+
+                    Check(string.Equals(chain.AddIn.LastHandshakeContextId, (string)GetPrivateField(hostSession, "_handshakeContextId"), StringComparison.Ordinal),
+                        "handshakeContextId matches on Host and AddIn (PilHello RequestId)");
+
+                    var reg = chain.RegisterReady();
+                    Check(reg != null && reg.Accepted, "Protected registration works end-to-end with derived context-bound keys");
+                }
+            });
+
+            RunTest("HKDF: keys change when BridgeInstanceId or handshakeContextId changes; invalid context rejected; IKM stays shared secret", () =>
+            {
+                byte[] secret = PilTestSecretFixture.GenerateRandomSecret32();
+                string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                byte[] cn32 = PilCryptoPrimitives.DecodeNonce32(cn), sn32 = PilCryptoPrimitives.DecodeNonce32(sn);
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid(), ctx = Guid.NewGuid().ToString("N");
+
+                byte[] h2aBase, a2hBase;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn32, sn32, aid, iid, bid, ctx, out h2aBase, out a2hBase);
+
+                // Change ONLY BridgeInstanceId -> both directional keys differ
+                byte[] h2aDiffBridge, a2hDiffBridge;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn32, sn32, aid, iid, NewLowerGuid(), ctx, out h2aDiffBridge, out a2hDiffBridge);
+                Check(!h2aBase.SequenceEqual(h2aDiffBridge) && !a2hBase.SequenceEqual(a2hDiffBridge), "Changing BridgeInstanceId changes BOTH K_HostToAddIn and K_AddInToHost");
+
+                // Change ONLY handshakeContextId -> both directional keys differ
+                byte[] h2aDiffCtx, a2hDiffCtx;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn32, sn32, aid, iid, bid, Guid.NewGuid().ToString("N"), out h2aDiffCtx, out a2hDiffCtx);
+                Check(!h2aBase.SequenceEqual(h2aDiffCtx) && !a2hBase.SequenceEqual(a2hDiffCtx), "Changing handshakeContextId changes BOTH K_HostToAddIn and K_AddInToHost");
+
+                // IKM still shared secret: changing secret changes keys even with identical BridgeInstanceId/context/nonces
+                byte[] h2aDiffSecret, a2hDiffSecret;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(PilTestSecretFixture.GenerateRandomSecret32(), cn32, sn32, aid, iid, bid, ctx, out h2aDiffSecret, out a2hDiffSecret);
+                Check(!h2aBase.SequenceEqual(h2aDiffSecret) && !a2hBase.SequenceEqual(a2hDiffSecret), "Adapter secret remains HKDF IKM (secret change still changes keys)");
+
+                // Direction labels still distinct
+                Check(!h2aBase.SequenceEqual(a2hBase), "K_HostToAddIn still distinct from K_AddInToHost with expanded context");
+
+                // Null/empty/whitespace context values rejected by ArgumentException
+                string[] badValues = { null, "", "   " };
+                foreach (string bad in badValues)
+                {
+                    bool badBridgeRejected = false, badCtxRejected = false;
+                    byte[] x, y;
+                    try { PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn32, sn32, aid, iid, bad, ctx, out x, out y); } catch (ArgumentException) { badBridgeRejected = true; }
+                    try { PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn32, sn32, aid, iid, bid, bad, out x, out y); } catch (ArgumentException) { badCtxRejected = true; }
+                    Check(badBridgeRejected && badCtxRejected, "Null/empty/whitespace BridgeInstanceId or handshakeContextId rejected by HKDF input validation");
+                }
+
+                // Cross-context MAC proof: frame signed with key derived under context B fails verification under context A's keys
+                var endpointCtxA = PilEndToEndEndpoint.CreateForHost(h2aBase, a2hBase);
+                var senderCtxB = PilEndToEndEndpoint.CreateForAddIn(h2aDiffCtx, a2hDiffCtx);
+                PilProtectedFrame crossFrame = senderCtxB.CreateProtectedFrame(PilMessageTypes.AdapterConnectionState, Guid.NewGuid().ToString("N"), null, "{}");
+                var res = endpointCtxA.VerifyInboundFrame(crossFrame);
+                Check(!res.Accepted && res.ErrorCode == PilErrorCodes.AuthFailed && endpointCtxA.LastReceivedSequence == 0, "Frame signed under a different handshakeContextId fails MAC on session with original context");
+            });
+
+            RunTest("Sequence boundary (unit): long.MaxValue-1 is last normal value; long.MaxValue NEVER processed as ordinary operation", () =>
+            {
+                Check(PilSessionSequenceGuard.MaxNormalSequence == long.MaxValue - 1L && PilSessionSequenceGuard.MaxNormalSequence == 9223372036854775806L,
+                    "MaxNormalSequence constant equals long.MaxValue - 1");
+
+                byte[] h2a, a2h;
+                string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                string aid = NewLowerGuid(), iid = NewLowerGuid(), bid = NewLowerGuid(), ctx = "boundary-ctx";
+                DerivePairForTest(out h2a, out a2h, PilTestSecretFixture.GenerateRandomSecret32(), cn, sn, aid, iid, bid, ctx);
+                string req = Guid.NewGuid().ToString("N"), body = "{\"x\":1}";
+
+                // Outbound endpoint: last normal sequence emitted is MaxNormalSequence, next attempt throws SequenceExhausted (never MaxValue)
+                var outEp = PilEndToEndEndpoint.CreateForAddIn(h2a, a2h);
+                object outGuard = GetPrivateField(outEp, "_sendGuard");
+                SetPrivateField(outGuard, "_nextOutboundSequence", MaxNormalSequence() - 1L);
+                PilProtectedFrame lastNormal = outEp.CreateProtectedFrame(PilMessageTypes.PilLinkEvent, req, null, body);
+                Check(lastNormal.Sequence == PilSessionSequenceGuard.MaxNormalSequence && lastNormal.Sequence != long.MaxValue, "Outbound last normal frame has Sequence = long.MaxValue - 1");
+
+                bool threwExhausted = false;
+                try { outEp.CreateProtectedFrame(PilMessageTypes.PilLinkEvent, req, null, body); }
+                catch (PilIntegrationException ex) { threwExhausted = ex.Code == PilIntegrationErrorCodes.SequenceExhausted; }
+                Check(threwExhausted, "Next outbound frame after MaxNormalSequence throws SequenceExhausted (boundary MaxValue never emitted)");
+
+                // Inbound endpoint: MaxNormalSequence accepted as normal; subsequent boundary MaxValue REFUSED without recording it as normal sequence
+                var inEp = PilEndToEndEndpoint.CreateForHost(h2a, a2h);
+                object inGuard = GetPrivateField(inEp, "_receiveGuard");
+                Check(inEp.VerifyInboundFrame(MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, PilSessionSequenceGuard.MaxNormalSequence, PilMessageTypes.PilLinkEvent, req, null, body)).Accepted,
+                    "Inbound MaxNormalSequence accepted as last normal sequence");
+
+                var boundaryFrame = MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, long.MaxValue, PilMessageTypes.PilLinkEvent, req, null, body);
+                var bRes = inEp.VerifyInboundFrame(boundaryFrame);
+                long storedAfterBoundary = (long)GetPrivateField(inGuard, "_lastInboundSequence");
+                Check(!bRes.Accepted && bRes.ErrorCode == PilIntegrationErrorCodes.SequenceExhausted, "Inbound boundary frame Sequence=long.MaxValue rejected with SequenceExhausted despite valid MAC");
+                Check(storedAfterBoundary == PilSessionSequenceGuard.MaxNormalSequence && inEp.LastReceivedSequence == PilSessionSequenceGuard.MaxNormalSequence,
+                    "Boundary frame was NOT recorded as last normal sequence (counter stayed at MaxNormalSequence, not MaxValue)");
+
+                // Any further frame after exhaustion is refused too
+                var afterFrame = MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 10, PilMessageTypes.PilLinkEvent, req, null, body);
+                Check(!inEp.VerifyInboundFrame(afterFrame).Accepted, "After exhaustion no new operations/messages accepted on inbound endpoint");
+
+                // Fresh endpoint receiving ONLY boundary MaxValue rejects without setting counter
+                var freshIn = PilEndToEndEndpoint.CreateForHost(h2a, a2h);
+                var fRes = freshIn.VerifyInboundFrame(MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, long.MaxValue, PilMessageTypes.PilLinkEvent, req, null, body));
+                Check(!fRes.Accepted && fRes.ErrorCode == PilIntegrationErrorCodes.SequenceExhausted && freshIn.LastReceivedSequence == 0, "Fresh endpoint refuses boundary MaxValue and keeps LastReceivedSequence == 0");
+            });
+
+            RunTest("Sequence boundary (live Host session): inbound boundary MaxValue frame closes session with SequenceExhausted WITHOUT dispatch", () =>
+            {
+                using (var chain = E2EChainContext.Open())
+                {
+                    chain.Handshake();
+                    chain.RegisterReady();
+                    PilBridgeSession hostSession = chain.HostServer.LastSession;
+                    Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Ready, 2000), "Host session Ready before boundary injection");
+
+                    string beforeDispatched = hostSession.LastDispatchedMessageType;
+                    object hostEndpoint = GetPrivateField(hostSession, "_endToEnd");
+                    object receiveGuard = GetPrivateField(hostEndpoint, "_receiveGuard");
+                    long inboundSeqBefore = (long)GetPrivateField(receiveGuard, "_lastInboundSequence");
+
+                    // Derive exact session AddIn signing key (same context as session) to build valid-MAC boundary frame
+                    byte[] dummyH2A, sessionAddInKey;
+                    DerivePairForTest(out dummyH2A, out sessionAddInKey, chain.SharedSecret, chain.AddIn.LastClientNonce, chain.AddIn.LastServerNonce,
+                        chain.AdapterId, chain.InstanceId, chain.BridgeInstanceId, chain.AddIn.LastHandshakeContextId);
+
+                    string innerPayload = "{\"AdapterId\":\"" + chain.AdapterId + "\",\"AdapterInstanceId\":\"" + chain.InstanceId + "\",\"HostLinkState\":\"Ready\",\"AddInLinkState\":\"Ready\",\"OverallState\":\"Ready\",\"TimestampUtc\":\"" + DateTime.UtcNow.ToString("O") + "\"}";
+                    // Otherwise-valid inner AdapterConnectionState with Sequence = long.MaxValue and VALID MAC
+                    PilProtectedFrame boundaryFrame = MakeSignedFrame(sessionAddInKey, PilEndToEndDirections.AddInToHost, long.MaxValue, PilMessageTypes.AdapterConnectionState, Guid.NewGuid().ToString("N"), null, innerPayload);
+                    chain.AddIn.SendProtectedFrameObject(boundaryFrame);
+
+                    bool terminated = WaitUntil(() => hostSession.IsTerminated, 5000);
+                    long inboundSeqAfter = (long)GetPrivateField(receiveGuard, "_lastInboundSequence");
+                    Check(terminated, "Host session terminated on boundary MaxValue frame");
+                    Check(hostSession.SessionState == PilConnectionStates.Disconnected && hostSession.LastErrorCode == PilIntegrationErrorCodes.SequenceExhausted,
+                        "Host session ended with refusal state Disconnected and LastErrorCode == SequenceExhausted (got " + hostSession.LastErrorCode + ")");
+                    Check(hostSession.LastDispatchedMessageType == beforeDispatched, "Boundary MaxValue frame was NEVER passed to dispatch/HandleAuthenticatedMessageAsync");
+                    Check(inboundSeqAfter == inboundSeqBefore, "Session inbound sequence counter was not advanced to long.MaxValue (unchanged after refusal)");
+                }
+            });
+
+            RunTest("Sequence boundary (live Host session): outbound guard at limit refuses command without sending boundary frame and closes session", () =>
+            {
+                using (var chain = E2EChainContext.Open())
+                {
+                    chain.Handshake();
+                    chain.RegisterReady();
+                    PilBridgeSession hostSession = chain.HostServer.LastSession;
+                    Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Ready, 2000), "Host session Ready");
+
+                    object hostEndpoint = GetPrivateField(hostSession, "_endToEnd");
+                    object sendGuard = GetPrivateField(hostEndpoint, "_sendGuard");
+                    // Put send counter AT last normal value (MaxNormalSequence = long.MaxValue - 1): next would be boundary MaxValue
+                    SetPrivateField(sendGuard, "_nextOutboundSequence", PilSessionSequenceGuard.MaxNormalSequence);
+
+                    int dispatchBefore = hostSession.CommandDispatchCount;
+                    var res = hostSession.GetCadStatusAsync(true, CancellationToken.None).GetAwaiter().GetResult();
+                    Check(res.ErrorCode == PilIntegrationErrorCodes.SequenceExhausted, "Command refused with SequenceExhausted when next sequence would be boundary MaxValue");
+                    Check(hostSession.CommandDispatchCount == dispatchBefore, "No boundary MaxValue frame was sent to transport (CommandDispatchCount unchanged)");
+                    Check(hostSession.IsTerminated && hostSession.SessionState == PilConnectionStates.Disconnected && hostSession.LastErrorCode == PilIntegrationErrorCodes.SequenceExhausted,
+                        "Host session closed in terminal Disconnected with refusal code SequenceExhausted");
+                }
+            });
+        }
+
+        private static long MaxNormalSequence() { return long.MaxValue - 1L; }
 
         private static void CheckOptionalGuid(Type t, string propName)
         {

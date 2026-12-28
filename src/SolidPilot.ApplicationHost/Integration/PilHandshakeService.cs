@@ -166,6 +166,8 @@ namespace SolidPilot.ApplicationHost.Integration
             byte[] serverNonce32,
             string adapterId,
             string adapterInstanceId,
+            string bridgeInstanceId,
+            string handshakeContextId,
             out byte[] hostToAddInKey,
             out byte[] addInToHostKey)
         {
@@ -175,8 +177,9 @@ namespace SolidPilot.ApplicationHost.Integration
                 throw new ArgumentException("ClientNonce must be 32 bytes.", nameof(clientNonce32));
             if (serverNonce32 == null || serverNonce32.Length != NonceBytes)
                 throw new ArgumentException("ServerNonce must be 32 bytes.", nameof(serverNonce32));
-            if (string.IsNullOrWhiteSpace(adapterId) || string.IsNullOrWhiteSpace(adapterInstanceId))
-                throw new ArgumentException("AdapterId and AdapterInstanceId are required in HKDF context.");
+            if (string.IsNullOrWhiteSpace(adapterId) || string.IsNullOrWhiteSpace(adapterInstanceId)
+                || string.IsNullOrWhiteSpace(bridgeInstanceId) || string.IsNullOrWhiteSpace(handshakeContextId))
+                throw new ArgumentException("AdapterId, AdapterInstanceId, BridgeInstanceId and handshakeContextId are required in HKDF context.");
 
             byte[] nonceConcat = new byte[clientNonce32.Length + serverNonce32.Length];
             Buffer.BlockCopy(clientNonce32, 0, nonceConcat, 0, clientNonce32.Length);
@@ -195,15 +198,15 @@ namespace SolidPilot.ApplicationHost.Integration
                 prk = extractHmac.ComputeHash(sharedSecret);
             }
 
-            hostToAddInKey = HkdfExpandSha256SingleBlock32(prk, BuildKeyInfo("K_HostToAddIn", adapterId, adapterInstanceId));
-            addInToHostKey = HkdfExpandSha256SingleBlock32(prk, BuildKeyInfo("K_AddInToHost", adapterId, adapterInstanceId));
+            hostToAddInKey = HkdfExpandSha256SingleBlock32(prk, BuildKeyInfo("K_HostToAddIn", adapterId, adapterInstanceId, bridgeInstanceId, handshakeContextId));
+            addInToHostKey = HkdfExpandSha256SingleBlock32(prk, BuildKeyInfo("K_AddInToHost", adapterId, adapterInstanceId, bridgeInstanceId, handshakeContextId));
 
             // Defensive invariant (cryptographically guaranteed by distinct info labels): keys must never coincide.
             if (CryptographicOperations.FixedTimeEquals(hostToAddInKey, addInToHostKey))
                 throw new CryptographicException("Directional HKDF keys unexpectedly coincide.");
         }
 
-        private static byte[] BuildKeyInfo(string directionKeyLabel, string adapterId, string adapterInstanceId)
+        private static byte[] BuildKeyInfo(string directionKeyLabel, string adapterId, string adapterInstanceId, string bridgeInstanceId, string handshakeContextId)
         {
             using (var ms = new MemoryStream())
             using (var bw = new BinaryWriter(ms, new UTF8Encoding(false)))
@@ -213,6 +216,8 @@ namespace SolidPilot.ApplicationHost.Integration
                 bw.Write(PilProtocol.ProtocolVersion);
                 WriteStringField(bw, adapterId);
                 WriteStringField(bw, adapterInstanceId);
+                WriteStringField(bw, bridgeInstanceId);
+                WriteStringField(bw, handshakeContextId);
                 bw.Flush();
                 return ms.ToArray();
             }
@@ -402,7 +407,7 @@ namespace SolidPilot.ApplicationHost.Integration
         /// Derives the two directional session keys AFTER ClientProof succeeded.
         /// Returns null if no shared secret is available. Keys never leave endpoint memory via Bridge classes.
         /// </summary>
-        public async Task<PilDirectionalKeyPair> DeriveDirectionalKeysAsync(PilHelloPayload hello, string serverNonceB64, CancellationToken cancellationToken)
+        public async Task<PilDirectionalKeyPair> DeriveDirectionalKeysAsync(PilHelloPayload hello, string serverNonceB64, string handshakeContextId, CancellationToken cancellationToken)
         {
             if (_secretStore == null) return null;
             byte[] secret = await _secretStore.GetSecretAsync(hello.AdapterId, cancellationToken).ConfigureAwait(false);
@@ -411,7 +416,7 @@ namespace SolidPilot.ApplicationHost.Integration
             byte[] cn = PilCryptoPrimitives.DecodeNonce32(hello.ClientNonce);
             byte[] sn = PilCryptoPrimitives.DecodeNonce32(serverNonceB64);
             byte[] h2a, a2h;
-            PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn, sn, hello.AdapterId, hello.AdapterInstanceId, out h2a, out a2h);
+            PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn, sn, hello.AdapterId, hello.AdapterInstanceId, hello.BridgeInstanceId, handshakeContextId, out h2a, out a2h);
             return new PilDirectionalKeyPair(h2a, a2h);
         }
 

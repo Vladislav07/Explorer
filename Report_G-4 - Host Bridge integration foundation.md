@@ -573,3 +573,84 @@ Untracked — ровно новый файл `PilProtectedTransport.cs` и эт�
 ```
 
 **Остановка:** работа остановлена после проверки и обновления отчёта. Следующий этап без отдельного разрешения пользователя не начинается.
+
+### B.Финал. Финальная корректировка криптографической реализации (по двум замечаниям к разделу B)
+
+**Дата:** 28.12.2026. **Ветка:** `main`. **Локальный `HEAD` на старте:** `802cfe0e6a0eac189851c106d910e6433454b677` (`802cfe0 G-4.1` — предыдущая корректировка вместе с разделом B уже была закоммичена пользователем, рабочее дерево на старте чистое). Коммитов и `push` в этой задаче **не выполнялось**.
+
+#### 1. Замечание №1 — контекст HKDF (`BridgeInstanceId` и `handshakeContextId`)
+- **Что изменено:** в `PilCryptoPrimitives.DeriveDirectionalSessionKeys` (`src/SolidPilot.ApplicationHost/Integration/PilHandshakeService.cs`) добавлены обязательные параметры `string bridgeInstanceId` и `string handshakeContextId` (проверяются на непустоту — `null`/пустые/пробельные отклоняются `ArgumentException`). `BuildKeyInfo` дополнен полями **`BridgeInstanceId`** и **`handshakeContextId`** (строками с 4-байтной длиной LE в неразрывном бинарном `info` потоке).
+- **Сохранено без изменений:** общий Adapter secret по-прежнему является **IKM** в HKDF-Extract (`PRK = HMAC-SHA256(key = salt, data = sharedSecret)`), соль остаётся `SHA256(ClientNonce || ServerNonce)`, метки направлений `K_HostToAddIn` и `K_AddInToHost` и схема `HKDF-Extract`/`HKDF-Expand` неизменны.
+- **Полный текущий порядок полей в `info` каждого направления** (заменяет список полей в ранних описаниях разделов A/B): домен `"SolidPilot.PIL.E2E.DirectionalKey.v1"` (строка с длиной) → метка направления `"K_HostToAddIn"` или `"K_AddInToHost"` (строка с длиной) → `PilProtocol.ProtocolVersion` (`int32` LE) → `AdapterId` (строка с длиной) → `AdapterInstanceId` (строка с длиной) → **`BridgeInstanceId`** (строка с длиной) → **`handshakeContextId`** (строка с длиной).
+- **Одинаковость контекста на обеих сторонах Host ↔ AddIn:**
+  - Host (`PilHandshakeService.DeriveDirectionalKeysAsync(hello, serverNonceB64, handshakeContextId, ct)`) получает `hello.BridgeInstanceId` и `_handshakeContextId` из `PilBridgeSession` (вызов `PilBridgeSession.cs` обновлён — передаёт сохранённый `_handshakeContextId`, который равен `RequestId` принятого `PilHello`).
+  - Тестовый AddIn (`SimulatedE2EClient` в тестовом runner) передаёт в ту же функцию свой `bridgeInstanceId` и тот же `contextId` (`RequestId` отправленного `PilHello`).
+  - Проверено тестом на **живой сессии**: ключи, выведенные Host (`_sendKey`/`_receiveKey` внутреннего `PilEndToEndEndpoint`) побайтово равны независимо пересчитанным ключам AddIn, а ключ отправки Host равен ключу приёма AddIn и наоборот.
+
+#### 2. Замечание №2 — согласованное строгое поведение при границе 64-битного счётчика
+- **Правило:** последнее значение sequence, допустимое как обычная рабочая операция, — **`long.MaxValue - 1`** (константа `PilSessionSequenceGuard.MaxNormalSequence = long.MaxValue - 1 = 9223372036854775806`). Пограничное значение **`long.MaxValue` никогда не обрабатывается и не передаётся как обычная рабочая операция**.
+- **Входящий счётчик (`TryAcceptInbound`):**
+  - если `_inboundExhausted` уже `true` → `false`;
+  - если `sequence == long.MaxValue` (пограничный кадр) → выставляет `_inboundExhausted = true` и возвращает `false` **без записи `MaxValue` в `_lastInboundSequence` и без возврата кадра для dispatch** — даже если MAC этого кадра полностью валиден;
+  - остальные значения проверяются прежними правилами (`1 .. long.MaxValue - 1`, `> last`, повтор и меньшие отклоняются без сдвига счётчика).
+  - `PilEndToEndEndpoint.VerifyInboundFrame` при этом отказе возвращает `Accepted = false, ErrorCode = SequenceExhausted` (по `IsInboundExhausted` — сам `PilProtectedTransport.cs` не потребовалось менять, SHA-256 не изменился). В `PilBridgeSession` любой отказ верификации завершает сеанс в терминальном `Disconnected` с `LastErrorCode = SequenceExhausted` **до** вызова `HandleAuthenticatedMessageAsync`.
+- **Исходящий счётчик (`TryNextOutbound`):**
+  - выдаёт значения строго до `long.MaxValue - 1` включительно (`1 .. long.MaxValue - 1`);
+  - если следующий номер стал бы пограничным `long.MaxValue` (`_nextOutboundSequence >= MaxNormalSequence`) или `_outboundExhausted` уже `true` → выставляет `_outboundExhausted = true`, ставит `sequence = 0` и возвращает `false` — **пограничный кадр `long.MaxValue` не создаётся и не отправляется**;
+  - `PilBridgeSession` при этом ловит `PilIntegrationException(SequenceExhausted)` на записи, немедленно закрывает сеанс с отказом (`LastErrorCode = SequenceExhausted`, `Disconnected`, закрытие потока) и не увеличивает `CommandDispatchCount`.
+- Таким образом входящий и исходящий счётчики ведут себя **симметрично и строго**: после последней штатной операции (или уже при попытке передать/принять пограничный кадр) выполняются отказ сеанса, отсутствие переполнения и невозможность выполнения новых операций; пограничный кадр никогда не проходит как обычная рабочая операция.
+
+#### 3. Изменённые файлы и затронутые компоненты
+Изменены **3 файла кода/тестов** (+ этот файл отчёта = 4 пути в `git status`):
+1. `src/SolidPilot.ApplicationHost/Integration/PilHandshakeService.cs` — контекст `BridgeInstanceId`/`handshakeContextId` в `DeriveDirectionalSessionKeys`, `BuildKeyInfo` и `DeriveDirectionalKeysAsync`.
+2. `src/SolidPilot.ApplicationHost/Integration/PilBridgeSession.cs` — передача `_handshakeContextId` в `DeriveDirectionalKeysAsync`; строгий предел `MaxNormalSequence` в `PilSessionSequenceGuard` (`TryAcceptInbound` и `TryNextOutbound`).
+3. `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs` — обновлены сигнатуры вызовов HKDF в `SimulatedE2EClient`, группе 17 и `DerivePairForTest` (в тесте подписи кадров сессии передаются точные `BridgeInstanceId` и `LastHandshakeContextId` сессии); обновлён тест границы в группе 22 под новое правило; добавлена **группа 23** адресных тестов `TestG4FinalCryptoBoundaryGroup`.
+4. `Report_G-4 - Host Bridge integration foundation.md` — добавлено подразделение B.Финал.
+
+Не менялись (SHA-256 и `git diff` подтверждают): `PilProtectedTransport.cs` (`1335230dd186804ba9dc23474f9fd1150e6b2c27816733e5d2f2945dd6100ce8`), `Program.cs` хоста (`3fe2a9f0fb44924d3ce36186be66d75a60c715cf02ac01b63cfb7942c33dc8e6`), `SchemaMigrator.cs`/SQLite, `Contracts/Ipc/IpcEnvelope.cs` (`6edf33b74661ae4f15a5b768b3530b280ad3fa0263f55a05f0c29c12af8ebda3`) и `IpcMessageCodec.cs` (`52f3845dcff0c462b70451fe7d5365ce97ba8f0614aa191194e441cbb34bb0ab`) — UI IPC, Bridge lifecycle и архитектура не тронуты. `.sln` (`d348da012c908fe8d7a938fce797d20153b964d9cea0819eb8d00d74bec5c2c4`), все 4 основных `.csproj` (SHA-256 как в начале раздела B), `CLAUDE.md` и `_V1.md` неизменны. Новых проектов, NuGet и зависимостей нет; реального Pairing, CM и SOLIDWORKS AddIn нет. `PilOperationCoordinator.cs` не создан.
+
+#### 4. Сборка и полный регрессионный прогон (фактические команды и результаты)
+Команды сборки (выполнены фактически, коды выхода без конвейеров):
+- `dotnet build src/SolidPilot.Contracts/SolidPilot.Contracts.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit code = 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build src/SolidPilot.Core/SolidPilot.Core.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit code = 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build src/SolidPilot.ApplicationHost/SolidPilot.ApplicationHost.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit code = 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit code = 0, 0 предупреждений, 0 ошибок**.
+
+Полный тестовый прогон в изолированном контуре (только `%TEMP%` БД с GUID, `SOLIDPILOT_DB_PATH` и проверенные пути, pipe `SolidPilot.Test.*`):
+`./integrations/solidworks/tests/Pil.G1.Contracts.Tests/bin/Release/net10.0/Pil.G1.Contracts.Tests.exe`
+
+Выполнено **два последовательных полных прогона на итоговом коде**:
+- **Прогон 1: `SUMMARY: Passed = 2508, Failed = 0, Total = 2508` — exit code = 0.**
+- **Прогон 2: `SUMMARY: Passed = 2508, Failed = 0, Total = 2508` — exit code = 0.**
+- `Skipped = 0` (механизма пропуска нет). После прогонов проверка PowerShell дала **0 процессов** runner и **0 процессов** `SolidPilot.ApplicationHost`. Контроль неизменности пользовательской БД (размер и mtime `%LOCALAPPDATA%\SolidPilot\solidpilot.db`) прошёл в обоих прогонах.
+
+Разбивка по группам (совпадает в обоих прогонах):
+- Регрессия групп 1–16 (G-1, G-1.3, G-2, G-2.1, G-3): **2122 passed / 0 failed**;
+- Группа 17 (криптопримитивы HKDF/HMAC, теперь и с `BridgeInstanceId`/`handshakeContextId`): **45/0**;
+- Группа 18 (сессия/направления/PreAuth/разрывы на защищённом канале): **102/0**;
+- Группа 19 (границы Pairing/секретов): **23/0**;
+- Группа 20 (Fail-Closed реестра): **11/0**;
+- Группа 21 (реальные дочерние Host процессы, UI IPC регрессия, `L-Bridge-A`): **25/0**;
+- Группа 22 (E2E через непрозрачный Bridge, подмена полей, replay/sequence, обновлённая граница): **142/0** (на 1 проверку больше прежних 141 из-за добавленной проверки последнего штатного значения `MaxNormalSequence` в обновлённом тесте границы);
+- **Группа 23 (НОВЫЕ адресные тесты на оба замечания — 5 тестовых `RunTest` сценариев, фактический итог runner: 36 passed / 0 failed)**:
+  1. Побайтовое равенство ключей Host и AddIn на реальной сессии + равенство `handshakeContextId` на обеих сторонах + работоспособность защищённой регистрации;
+  2. Смена только `BridgeInstanceId` меняет оба ключа, смена только `handshakeContextId` меняет оба ключа, смена секрета-`IKM` меняет оба ключа, ключи направлений различны, отказ `null`/`""`/`"   "` для каждого из двух полей контекста, чужой кадр с ключом другого контекста не проходит MAC;
+  3. Граничные значения на уровне endpoint/guard: `MaxNormalSequence` константа, последнее штатное исходящее = `MaxNormalSequence`, следующий вызов бросает `SequenceExhausted` (не выпуская `MaxValue`), приём `MaxNormalSequence` проходит, а валидно подписанный пограничный `MaxValue` отклоняется с `SequenceExhausted` без записи в `_lastInboundSequence`, дальнейшие кадры после исчерпания отклоняются, чистый приёмник на `MaxValue` держит счётчик `0`;
+  4. **На живой сессии Host** входящий пограничный кадр `Sequence = long.MaxValue` с **валидным MAC** по трубе → сеанс завершается отказом `Disconnected` / `SequenceExhausted`, **кадр не проходит в `HandleAuthenticatedMessageAsync`** (`LastDispatchedMessageType` не меняется) и внутренний счётчик `_lastInboundSequence` не увеличивается;
+  5. **На живой сессии Host** исходящий guard на лимите (`MaxNormalSequence`) → следующая команда отклоняется с `SequenceExhausted`, **ни один кадр не отправлен** (`CommandDispatchCount` не изменился), сеанс терминально `Disconnected`.
+- Плюс 2 проверки вне групп (контроль пользовательской БД). Сумма: 2122 + 45 + 102 + 23 + 11 + 25 + 142 + 36 + 2 = **2508**.
+
+**Честная отметка о промежуточном прогоне перед финальным:** первый прогон с группой 23 дал `Passed = 2507, Failed = 1` из-за ошибки сравнения строки в самом тесте (`string == object` через рефлексию сравнивало ссылки, а сериализатор создал новый экземпляр `string` — там же было единственное предупреждение `CS0253`). Сами байты ключей Host и AddIn уже совпадали; проверка заменена на `string.Equals(..., StringComparison.Ordinal)`. После этого сборка 0/0 и оба полных прогона дали **2508/2508, Failed = 0**.
+
+#### Итоговый `git status` после финальной корректировки
+
+Ветка `main`, `HEAD = 802cfe0e6a0eac189851c106d910e6433454b677` (коммиты не делались, индекс не менялся — `git diff --cached` пуст, untracked-файлов нет). `git diff --stat` по коду до записи отчёта: 3 файла, +245 / −34 строки. Фактический вывод `git status --short --untracked-files=all` после записи отчёта:
+
+```text
+ M "Report_G-4 - Host Bridge integration foundation.md"
+ M integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs
+ M src/SolidPilot.ApplicationHost/Integration/PilBridgeSession.cs
+ M src/SolidPilot.ApplicationHost/Integration/PilHandshakeService.cs
+```
+
+**Остановка:** финальная корректировка и регрессионный прогон выполнены. Следующий этап без отдельного разрешения пользователя не начинается. Представлено на проверку.

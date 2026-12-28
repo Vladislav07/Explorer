@@ -29,6 +29,10 @@ namespace SolidPilot.ApplicationHost.Integration
     /// </summary>
     public sealed class PilSessionSequenceGuard
     {
+        // Strict boundary: the last sequence value allowed as an ordinary working frame is (long.MaxValue - 1).
+        // Boundary value long.MaxValue is NEVER dispatched (inbound) and NEVER emitted (outbound): it means exhaustion -> session refusal.
+        public const long MaxNormalSequence = long.MaxValue - 1;
+
         private readonly object _gate = new object();
         private long _lastInboundSequence; // starts at 0; first valid sequence is 1
         private long _nextOutboundSequence; // incremented to produce next outbound sequence starting at 1
@@ -63,20 +67,27 @@ namespace SolidPilot.ApplicationHost.Integration
         }
 
         /// <summary>
-        /// Atomic check-and-update AFTER MAC verification. Repeated (== last) or smaller (&lt; last) sequences
-        /// and non-positive values are rejected without mutating state. Reaching long.MaxValue marks inbound
-        /// sequence space exhausted so subsequent messages are refused (no overflow).
+        /// Atomic check-and-update AFTER MAC verification. Repeated or smaller sequences are rejected without mutation.
+        /// Boundary sequence long.MaxValue is REFUSED as an ordinary working frame: marks _inboundExhausted and returns false
+        /// WITHOUT processing it as a normal value (caller must refuse/close the session without dispatch).
         /// </summary>
         public bool TryAcceptInbound(long sequence)
         {
             lock (_gate)
             {
-                if (_inboundExhausted || sequence <= 0 || sequence <= _lastInboundSequence)
+                if (_inboundExhausted)
+                    return false;
+
+                if (sequence == long.MaxValue)
+                {
+                    _inboundExhausted = true;
+                    return false; // boundary frame not accepted for ordinary dispatch
+                }
+
+                if (sequence <= 0 || sequence > MaxNormalSequence || sequence <= _lastInboundSequence)
                     return false;
 
                 _lastInboundSequence = sequence;
-                if (sequence == long.MaxValue)
-                    _inboundExhausted = true;
                 return true;
             }
         }
@@ -85,7 +96,8 @@ namespace SolidPilot.ApplicationHost.Integration
         {
             lock (_gate)
             {
-                if (_outboundExhausted || _nextOutboundSequence == long.MaxValue)
+                // Symmetric rule with inbound: never emit boundary long.MaxValue or overflow. Refuse before boundary.
+                if (_outboundExhausted || _nextOutboundSequence >= MaxNormalSequence)
                 {
                     _outboundExhausted = true;
                     sequence = 0;
@@ -93,9 +105,7 @@ namespace SolidPilot.ApplicationHost.Integration
                 }
 
                 _nextOutboundSequence++;
-                sequence = _nextOutboundSequence;
-                if (_nextOutboundSequence == long.MaxValue)
-                    _outboundExhausted = true;
+                sequence = _nextOutboundSequence; // max emitted is MaxNormalSequence (long.MaxValue - 1)
                 return true;
             }
         }
@@ -470,7 +480,7 @@ namespace SolidPilot.ApplicationHost.Integration
                 }
 
                 // Derive two independent directional keys via HKDF with shared Adapter secret as IKM.
-                PilDirectionalKeyPair keys = await _handshakeService.DeriveDirectionalKeysAsync(_hello, _serverNonce, CancellationToken.None).ConfigureAwait(false);
+                PilDirectionalKeyPair keys = await _handshakeService.DeriveDirectionalKeysAsync(_hello, _serverNonce, _handshakeContextId, CancellationToken.None).ConfigureAwait(false);
                 if (keys == null)
                 {
                     LastErrorCode = PilErrorCodes.AuthFailed;
