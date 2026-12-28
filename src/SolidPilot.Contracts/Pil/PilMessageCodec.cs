@@ -13,6 +13,8 @@ namespace SolidPilot.Contracts.Pil
     /// IpcMessageCodec.Create / GetPayload / ValidateEnvelope.
     /// Only envelope byte serialization reuses IpcMessageCodec.Encode / DecodeEnvelope (envelope-only),
     /// and DataContractJsonSerializer handles concrete payloads as UTF-8 without BOM.
+    /// Required field presence is enforced by DataMember(IsRequired = true) during deserialization,
+    /// and semantic non-empty/GUID checks are explicitly applied to the deserialized result.
     /// </summary>
     public static class PilMessageCodec
     {
@@ -127,19 +129,28 @@ namespace SolidPilot.Contracts.Pil
                 throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "Payload JSON root must be an object '{...}'.");
             }
 
+            TPayload result;
             try
             {
                 byte[] bytes = Utf8NoBom.GetBytes(envelope.Payload);
                 using (var ms = new MemoryStream(bytes, false))
                 {
                     var serializer = new DataContractJsonSerializer(typeof(TPayload));
-                    return (TPayload)serializer.ReadObject(ms);
+                    result = (TPayload)serializer.ReadObject(ms);
                 }
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
                 throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "Payload does not match PIL DTO " + typeof(TPayload).Name + ".");
             }
+
+            if (result == null)
+            {
+                throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "Payload deserialized to null.");
+            }
+
+            ValidatePayloadSemantics(result);
+            return result;
         }
 
         public static byte[] Encode(IpcEnvelope envelope)
@@ -155,6 +166,130 @@ namespace SolidPilot.Contracts.Pil
         public static IpcEnvelope DecodeEnvelope(byte[] utf8Json)
         {
             return IpcMessageCodec.DecodeEnvelope(utf8Json);
+        }
+
+        private static void ValidatePayloadSemantics(object payload)
+        {
+            if (payload is PilHelloPayload hello)
+            {
+                RequireNonEmptyString(hello.AdapterKind, "AdapterKind");
+                RequireCanonicalGuid(hello.AdapterInstanceId, "AdapterInstanceId");
+                RequireNonEmptyString(hello.ClientNonce, "ClientNonce");
+                ValidateOptionalGuid(hello.AdapterId, "AdapterId");
+                ValidateOptionalGuid(hello.BridgeInstanceId, "BridgeInstanceId");
+            }
+            else if (payload is PilChallengePayload challenge)
+            {
+                RequireCanonicalGuid(challenge.AdapterInstanceId, "AdapterInstanceId");
+                RequireNonEmptyString(challenge.ServerNonce, "ServerNonce");
+            }
+            else if (payload is PilAuthResponsePayload authResponse)
+            {
+                RequireCanonicalGuid(authResponse.AdapterInstanceId, "AdapterInstanceId");
+                RequireNonEmptyString(authResponse.ClientProof, "ClientProof");
+            }
+            else if (payload is PilAuthResultPayload authResult)
+            {
+                RequireCanonicalGuid(authResult.AdapterInstanceId, "AdapterInstanceId");
+                RequireNonEmptyString(authResult.State, "State");
+                ValidateOptionalGuid(authResult.AdapterId, "AdapterId");
+            }
+            else if (payload is AdapterRegistrationPayload registration)
+            {
+                RequireCanonicalGuid(registration.AdapterId, "AdapterId");
+                RequireCanonicalGuid(registration.AdapterInstanceId, "AdapterInstanceId");
+                RequireNonEmptyString(registration.AdapterKind, "AdapterKind");
+                RequireCanonicalGuid(registration.BridgeInstanceId, "BridgeInstanceId");
+            }
+            else if (payload is AdapterRegistrationResultPayload registrationResult)
+            {
+                RequireCanonicalGuid(registrationResult.AdapterId, "AdapterId");
+                RequireCanonicalGuid(registrationResult.AdapterInstanceId, "AdapterInstanceId");
+                RequireNonEmptyString(registrationResult.State, "State");
+                ValidateOptionalGuid(registrationResult.HostSessionId, "HostSessionId");
+            }
+            else if (payload is AdapterConnectionStatePayload connectionState)
+            {
+                RequireCanonicalGuid(connectionState.AdapterId, "AdapterId");
+                RequireCanonicalGuid(connectionState.AdapterInstanceId, "AdapterInstanceId");
+                RequireNonEmptyString(connectionState.HostLinkState, "HostLinkState");
+                RequireNonEmptyString(connectionState.AddInLinkState, "AddInLinkState");
+                RequireNonEmptyString(connectionState.OverallState, "OverallState");
+                RequireNonEmptyString(connectionState.TimestampUtc, "TimestampUtc");
+                ValidateOptionalGuid(connectionState.BridgeInstanceId, "BridgeInstanceId");
+            }
+            else if (payload is PilPingRequestPayload pingRequest)
+            {
+                RequireNonEmptyString(pingRequest.Message, "Message");
+            }
+            else if (payload is PilPingResponsePayload pingResponse)
+            {
+                RequireNonEmptyString(pingResponse.Echo, "Echo");
+                RequireNonEmptyString(pingResponse.ResponderRole, "ResponderRole");
+                RequireNonEmptyString(pingResponse.RespondedUtc, "RespondedUtc");
+            }
+            else if (payload is PilGetCadStatusRequestPayload statusRequest)
+            {
+                RequireCanonicalGuid(statusRequest.OperationId, "OperationId");
+            }
+            else if (payload is PilGetCadStatusResponsePayload statusResponse)
+            {
+                RequireCanonicalGuid(statusResponse.OperationId, "OperationId");
+                RequireNonEmptyString(statusResponse.Status, "Status");
+                RequireNonEmptyString(statusResponse.CompletedUtc, "CompletedUtc");
+            }
+            else if (payload is PilCancelOperationPayload cancel)
+            {
+                RequireCanonicalGuid(cancel.OperationId, "OperationId");
+            }
+            else if (payload is PilLinkEventPayload linkEvent)
+            {
+                RequireNonEmptyString(linkEvent.EventKind, "EventKind");
+                RequireNonEmptyString(linkEvent.WhichLink, "WhichLink");
+                RequireNonEmptyString(linkEvent.TimestampUtc, "TimestampUtc");
+            }
+            else if (payload is PilErrorPayload error)
+            {
+                RequireNonEmptyString(error.ErrorCode, "ErrorCode");
+                RequireNonEmptyString(error.Message, "Message");
+            }
+        }
+
+        private static void RequireNonEmptyString(string value, string fieldName)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "Required string field " + fieldName + " must not be null or empty.");
+            }
+        }
+
+        private static void RequireCanonicalGuid(string value, string fieldName)
+        {
+            RequireNonEmptyString(value, fieldName);
+            if (!IsCanonicalLowercaseGuid(value))
+            {
+                throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "Field " + fieldName + " must be a canonical lowercase GUID ('D' format).");
+            }
+        }
+
+        private static void ValidateOptionalGuid(string value, string fieldName)
+        {
+            if (value != null)
+            {
+                RequireCanonicalGuid(value, fieldName);
+            }
+        }
+
+        private static bool IsCanonicalLowercaseGuid(string value)
+        {
+            Guid parsed;
+            if (string.IsNullOrWhiteSpace(value) || !Guid.TryParse(value, out parsed))
+            {
+                return false;
+            }
+
+            // Additional canonical representation check: exact lowercase hyphenated "D" string, no braces/no uppercase/no extra chars.
+            return string.Equals(value, parsed.ToString("D"), StringComparison.Ordinal);
         }
 
         private static string SerializeToJson(object value, Type type)

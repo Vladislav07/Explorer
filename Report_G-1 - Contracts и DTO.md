@@ -1,185 +1,176 @@
-# Отчёт по подэтапу G-1 — Contracts и DTO
+# Отчёт по подэтапу G-1 — Contracts и DTO (с устранением замечаний приёмки)
 
-**Дата:** 28.12.2026.
+**Дата последнего обновления:** 28.12.2026.
+**Назначение документа:** отчёт по реализации G-1 и последующей точечной корректировке по замечаниям пользователя. Сохранены полезные сведения исходного отчёта G-1 и добавлены результаты устранения замечаний.
 
-## Примечание об имени файла отчёта
-В задании было указано имя `Report_G-1: Contracts и DTO.md`. В Windows (NTFS) символ `:` недопустим как обычный символ имени файла — обращение по пути с `:` приводит к созданию скрытого Alternate Data Stream (`Report_G-1` без расширения с альтернативным потоком данных), который не отображается как отдельный файл в обычном списке каталога и не виден Git как файл отчёта. Поэтому отчёт сохранён в корне репозитория под именем без недопустимого символа: **`Report_G-1 - Contracts и DTO.md`** (двоеточие заменено на пробел-дефис-пробел). Создание ADS-файла не выполнялось.
+## 0. Примечание об имени файла отчёта (NTFS)
+В исходном задании G-1 было указано имя `Report_G-1: Contracts и DTO.md`. Символ `:` недопустим в обычном имени файла Windows NTFS: запись по такому пути создаёт скрытый Alternate Data Stream `Report_G-1`, а не обычный видимый для Git файл. Поэтому отчёт изначально был сохранён как **`Report_G-1 - Contracts и DTO.md`** и в этой задаче **обновлён именно этот существующий файл** (в задании на корректировку явно разрешено обновить уже существующий отчёт с этим именем). Скрытых ADS-файлов не создаётся.
 
-## 1. Предварительная проверка (выполнена до изменения файлов)
-- **Фактический корень локального репозитория:** `C:/Users/v.belov/source_work/SwPilot/work` (получен через `git rev-parse --show-toplevel`).
-- **Локальная ветка:** `main`.
-- **Локальный `HEAD` на старте:** `9a546dc369739bf822b4e41fd054c6ee0bd83a71` (коммит пользователя `9a546dc Foundation_1`).
-- **Применимые `CLAUDE.md`:** `C:\Users\v.belov\source_work\SwPilot\work\CLAUDE.md` (в родительских папках выше `work` отдельного `CLAUDE.md` нет — проверено ранее; глобальный пользовательский учтён). Сам файл `CLAUDE.md` не менялся (`SHA-256` совпадает). Раздел 5 `CLAUDE.md` относит SOLIDWORKS API и CAD-операции за пределы v0.1 «unless separately authorized» — пользователь дал отдельное прямое разрешение на G-1, при этом G-1 физически не содержит ни SOLIDWORKS API, ни COM, ни исполнения CAD-команд (только сериализуемые DTO и кодек JSON). Поэтому противоречия между планом, `CLAUDE.md` и исходным кодом, требующего остановки до изменения файлов, не возникло.
-- **Существующие изменения на старте:** локальный `git status` был полностью чистым — **0 предсуществовавших изменённых файлов, 0 untracked-файлов** (пользователь предварительно закоммитил все предыдущие правки и файлы). Примечание к раннему вопросу об откате: пользователь сначала написал «откат», затем отменил его словами «откатывать ничего не надо» и «действуй по последнему промту». К моменту ошибочного `git restore` дерево уже было чистым (`HEAD` уже содержал правки), поэтому `git restore` ничего не откатил и ничего не изменил — это подтверждено последующим коммитом и состоянием файлов пользователя.
-- **Структура `SolidPilot.Contracts.csproj`:** SDK-style (`<Project Sdk="Microsoft.NET.Sdk">`), `TargetFramework=netstandard2.0`, `LangVersion=7.3`, `ImplicitUsings=disable`, `Nullable=disable`, без ссылок на проекты и без NuGet-пакетов. Новые `.cs` файлы подхватываются автоматически через стандартный globbing.
-- **Соглашения кодирования и существующие IPC-контракты:** прочитаны `IpcDefaults.cs`, `IpcEnvelope.cs`, `IpcFraming.cs`, `IpcProtocolException.cs`, `IpcMessageTypes.cs`, `IpcMessageCodec.cs`, `IpcPayloads.cs`, `ChatIpcPayloads.cs`. Сохранены стиль пространств имён, `public static class` для констант и `public sealed class` с `get; set;` и `[DataContract]`/`[DataMember(Order = N, EmitDefaultValue = false)]` для DTO, строковые константы вместо `enum`, `DataContractJsonSerializer` и `UTF8Encoding(false)` (UTF-8 без BOM).
-- **План V1:** прочитаны раздел C целиком (C.1–C.7) и раздел G (общие правила и подэтап G-1).
+## 1. Предварительная проверка перед корректировкой (§2 задания)
+- **Корень репозитория:** `C:/Users/v.belov/source_work/SwPilot/work` (`git rev-parse --show-toplevel`), репозиторий локальный (`Explorer` — локальное имя/remote имя проекта не запрашивалось и не проверялось на remote, работа только с локальной копией).
+- **Ветка:** `main` (целевая ветка `main` совпадает).
+- **Локальный `HEAD` на старте:** `b1a52f9900d0ccde8b834ee573150d95ff7e48f7` (коммит пользователя `b1a52f9 G-1`).
+- **`CLAUDE.md` и инструкции:** прочитаны `work\CLAUDE.md` (в родительских папках выше `work` нет `CLAUDE.md`) и глобальные инструкции. Файл `CLAUDE.md` не менялся (SHA-256 `e202079cf2c227bdff22445623dad525e2b22df78847762baeb9fcd64cc04fef` до и после). Раздел 5 `CLAUDE.md` относит SOLIDWORKS API/CAD за пределы v0.1 «unless separately authorized» — пользователь дал прямое разрешение на G-1…G-3, а текущие правки строго внутри чистых DTO и JSON-кодека без COM, SOLIDWORKS API и исполнения команд.
+- **`git status` и предсуществовавшие изменения на старте:** рабочее дерево было **полностью чистым** — **0 изменённых файлов и 0 untracked-файлов** (пользователь закоммитил предыдущий результат G-1 в `b1a52f9`). Поэтому все прежние G-1 файлы (`PilProtocol.cs`, `PilPayloads.cs`, `PilMessageCodec.cs`, `Program.cs` runner, `Report_G-1 - Contracts и DTO.md`) на момент старта являются **tracked** и теперь видны в `git diff` как изменённые (`M`) там, где разрешено править.
+- **Изучены:** разделы C (C.1–C.7, особенно C.2 и таблица C.3) и G-1 плана `Этап 0. Подготовка Integration Foundation_V1.md`, все 4 указанных объекта кода (`PilProtocol.cs`, `PilPayloads.cs`, `PilMessageCodec.cs` и папка runner).
+- **Неожиданных изменений в репозитории или конфликтов с инструкциями на старте не обнаружено.** GitHub, `fetch`, `pull`, `push` и remote Git не использовались.
 
-## 2. Перечень созданных файлов
+## 2. Какие замечания устранены (4 пункта §1 задания)
 
-### Основные файлы контрактов (ровно 3 новых файла, как требует задание)
-1. `src/SolidPilot.Contracts/Pil/PilProtocol.cs`
-2. `src/SolidPilot.Contracts/Pil/PilPayloads.cs`
-3. `src/SolidPilot.Contracts/Pil/PilMessageCodec.cs`
+1. **Проверка обязательных полей DTO при получении сообщений (замечание 1) — устранено.**
+   - В `PilPayloads.cs` всем полям из колонки «Обязательные поля» таблицы C.3 добавлен атрибут `[DataMember(Order = ..., IsRequired = true)]` (без `EmitDefaultValue = false` у обязательных полей — поэтому значения `false` и `0` по-прежнему явно пишутся в JSON). Это заставляет `DataContractJsonSerializer` отвергать отсутствие любого обязательного ключа в JSON ещё на этапе чтения — включая `bool` и `int` поля (`Success = false`, `IncludeActiveDocument = false`, `Accepted = false`, `ModelStateUnknown = false`, `ContractVersion = 0`), отсутствие которых в объекте после десериализации невозможно отличить от явно переданного `false`/`0`.
+   - Дополнительно в `PilMessageCodec.GetPayload` добавлена **явная проверка уже десериализованного результата** (`ValidatePayloadSemantics`), которая проверяет обязательные строки на непустоту и GUID-поля на канонический формат (см. ниже). `IsRequired` проверяет только факт наличия ключа, но пропускает JSON `null` и `""` для строк — именно это и закрывает пост-проверка результата десериализации.
+   - Ошибки отсутствия поля, `null`/`""`/пробельного значения или неверного формата идентификатора при получении всегда возвращаются как `IpcProtocolException` с кодом `PilErrorCodes.InvalidPayload` (никаких «успешных» приёмов с заполненными default значениями).
+2. **Проверка формата идентификаторов по C.2 (замечание 2) — устранено.**
+   - Реализована проверка через `Guid.TryParse` **плюс** сравнение исходной строки с каноническим представлением `parsed.ToString("D")` в `StringComparison.Ordinal` (`value == parsed.ToString("D")`). Принимается только непустая строка в точном каноническом lowercase hyphenated формате `'D'` (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` из 36 символов в нижнем регистре).
+   - Отклоняются `null`, `""`, пробелы/строки с краями, не-GUID строки, GUID в верхнем регистре, формат без дефисов `N` (32 hex), формат в фигурных скобках `B`, формат в круглых скобках `P` и строки с лидирующими/хвостовыми пробелами.
+   - Проверка **не распространяется** на не-GUID поля (ниже явный список). Новые форматы идентификаторов не вводились. Криптография, HMAC, секреты, реальный Pairing и handshake не реализовывались.
+3. **Уточнение поведения необязательного поля `Capabilities` (замечание 3) — устранено с явным разъяснением владельца поля.**
+   - **Уточнение по расхождению имени класса в тексте замечания (§5 задания):** в замечании было написано `PilHelloPayload.Capabilities`. По плану **C.3** и по исходной реализации `PilPayloads.cs` поле `Capabilities` находится в **`AdapterRegistrationPayload`**, а в `PilHelloPayload` этого поля **нет** (состав `PilHelloPayload` в C.3: `AdapterKind`, `AdapterInstanceId`, `ClientNonce` + опциональные `AdapterId`, `BridgeInstanceId`, `ClientVersion`).
+   - Переносить или добавлять `Capabilities` в `PilHelloPayload` **нельзя**: это нарушило бы контракт таблицы C.3 и прямой запрет §3 задания «Не меняй состав DTO без необходимости». Поэтому выбранное пользователем предпочтительное поведение применено **к реальному полю `AdapterRegistrationPayload.Capabilities`**, существующему в C.3. Это поведение не конфликтует с C.3: для `Capabilities` в C.3 указано «`List<string>`, опционально» — и отсутствие значения теперь действительно остаётся отсутствующим (`null`), а не превращается в пустой список.
+   - Что изменено: в `AdapterRegistrationPayload.Capabilities` **убрана автоматическая инициализация `= new List<string>()`**. Поле остаётся опциональным (`[DataMember(Order = 6, EmitDefaultValue = false)]`, `IsRequired` не выставляется). Теперь: новый объект имеет `Capabilities == null`; при отсутствии в JSON после десериализации остаётся `Capabilities == null`; при сериализации `null` ключ `"Capabilities"` опускается; явный `null` в JSON десериализуется в `null`; явный массив `[]` — в пустой список (`Count == 0`); непустой список — в тот же список без изменения порядка элементов. Новая семантика сверх этого не вводилась, поле обязательным не сделано. Состав DTO не менялся (проверено тестом: `PilHelloPayload.GetProperty("Capabilities") == null`, `AdapterRegistrationPayload.GetProperty("Capabilities") != null`).
+4. **`DefaultCommandTimeoutSeconds = 30` (замечание 4) — сохранено без изменения.**
+   - Файл `src/SolidPilot.Contracts/Pil/PilProtocol.cs` **вообще не редактировался** (проверено побайтовым SHA-256 до и после — совпадает). Константа имеет прежнее значение `30` и прежний комментарий о том, что это предлагаемое значение из C.3.
+   - **Отдельное указание: `DefaultCommandTimeoutSeconds = 30` остаётся ПРЕДВАРИТЕЛЬНЫМ значением и не считается окончательно согласованным параметром. Оно требует отдельного подтверждения пользователя.** Менять его без отдельного решения нельзя.
 
-### Внешний минимальный консольный тестовый runner (вне `SolidPilot.sln`, без NuGet)
-Расположение выбрано по плану (`integrations/solidworks/tests/...`, общие правила G плана V1):
-4. `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj` — SDK-style консольный проект (`net10.0`, C# `7.3`, `Nullable=disable`, `ImplicitUsings=disable`), **без единого `PackageReference`**, с единственной ссылкой `<ProjectReference Include="..\..\..\..\src\SolidPilot.Contracts\SolidPilot.Contracts.csproj" />`. В `SolidPilot.sln` не добавлялся.
-5. `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs` — тестовый набор в одном `.cs` файле (работает только с `MemoryStream` и массивами `byte[]` в памяти процесса; не создаёт файлов, не открывает процессов, сокетов, Named Pipes, COM, БД или сети).
+## 3. Обязательные и необязательные поля DTO (что именно проверяется при `GetPayload`)
 
-### Файл отчёта (явно запрошен пользователем)
-6. `Report_G-1 - Contracts и DTO.md` — настоящий файл в корне репозитория.
+Состав полей и их типы/Order не менялись. Изменена только атрибутная пометка `IsRequired = true` у обязательных полей и инициализация `Capabilities`. Ниже точная карта проверок.
 
-Никакие существующие файлы (`.cs`, `.csproj`, `.sln`, документы) не редактировались.
-
-## 3. Краткое описание контрактов и DTO
-
-Все новые типы находятся в пространстве имён `SolidPilot.Contracts.Pil` и совместимы с C# 7.3 и `netstandard2.0` (без nullable reference типов `string?`, records, `init`-свойств).
-
-### `PilProtocol.cs` — статические классы констант и предикаты
-- **`PilProtocol`:** `ProtocolVersion = 1` (отдельная константа от `IpcDefaults.ProtocolVersion`), `HostBridgePipeName = "SolidPilot.ApplicationHost.bridge.v1"`, `SwAddInPipeName = "SolidPilot.Pil.SwAddIn.v1"`, `PreAuthTimeoutSeconds = 10`, `DefaultCommandTimeoutSeconds = 30` (значение-пример из таблицы C.3, помечено как настраиваемая константа плана).
-- **`PilMessageTypes`:** закрытый набор из **14** строковых типов сообщений — по одному типу конверта на каждый конкретный DTO, потому что кодек сопоставляет `MessageType` → ровно один тип DTO:
-  - handshake: `PilHello`, `PilChallenge`, `PilAuthResponse`, `PilAuthResult`;
-  - регистрация и состояние: `AdapterRegistration`, `AdapterRegistrationResult`, `AdapterConnectionState`;
-  - пинг и статус: `PilPing` (запрос `PilPingRequestPayload`), `PilPingResponse` (ответ `PilPingResponsePayload`), `PilGetCadStatus` (запрос `PilGetCadStatusRequestPayload`), `PilGetCadStatusResponse` (ответ `PilGetCadStatusResponsePayload` — имя указано прямо в списке C.3 плана);
-  - отмена, события и ошибки: `PilCancelOperation`, `PilLinkEvent`, `PilError`.
-  - Методы и константы:
-    - `IsKnown(string)` — строго закрытый `switch` по 14 типам (не использует `IpcMessageTypes`);
-    - `GetAll()` — возвращает копию массива всех 14 строковых типов (удобно для перечисления в тестах);
-    - `IsPreAuthAllowed(string)` — возвращает `true` **строго только** для `PilHello` и `PilAuthResponse` (клиентские сообщения до аутентификации, по прямому требованию задания §4);
-    - `IsPreAuthServerResponse(string)` — отдельный предикат для серверных ответов этапа `PreAuth` (`PilChallenge`, `PilAuthResult`, `PilError`) — отделён от `IsPreAuthAllowed`, чтобы не расширять клиентский белый список двух типов, учитывая строку C.3 о серверных ответах в `PreAuth`;
-    - константы четырёх направлений плеч `DirectionHostToBridge` (`HostToBridge`), `DirectionBridgeToHost` (`BridgeToHost`), `DirectionBridgeToAddIn` (`BridgeToAddIn`), `DirectionAddInToBridge` (`AddInToBridge`) и метод таблицы допустимых направлений **`IsDirectionAllowed(string messageType, string direction)`**. Таблица направлений реализует правила C.3: `PilHello`/`PilAuthResponse` — только клиент→сервер (`BridgeToHost`, `BridgeToAddIn`, так как Bridge — клиент pipe на обоих плечах по плану B.2); `PilChallenge`/`PilAuthResult` — только сервер→клиент; `AdapterRegistration` — только `BridgeToHost`, `AdapterRegistrationResult` — только `HostToBridge`; `PilGetCadStatus` и `PilCancelOperation` — только `HostToBridge` и `BridgeToAddIn` (никогда AddIn→Bridge или Bridge→Host как команды от AddIn); `PilGetCadStatusResponse` — только `AddInToBridge` и `BridgeToHost`; `PilPing` — к цели (`HostToBridge`, `BridgeToAddIn`), `PilPingResponse` — обратно (`BridgeToHost`, `AddInToBridge`); `AdapterConnectionState` — на плече T1 в обе стороны; `PilLinkEvent` — `BridgeToAddIn`, `BridgeToHost` и штатное уведомление закрытия `HostToBridge`; `PilError` — в обе стороны на обоих плечах. Неизвестный `MessageType` или неизвестное направление всегда дают `false`.
-- **`PilErrorCodes`:** закрытый набор строковых кодов ошибок. Коды фрейминга/валидации (`InvalidFrameLength`, `FrameTooLarge`, `UnknownMessageType`, `InvalidPayload`, `PayloadTypeMismatch`, `UnsupportedProtocolVersion`, `InvalidEnvelope`, `MalformedMessage`) имеют те же строковые значения, что и `IpcErrorCodes` (чтобы ошибки `IpcFraming` сопоставлялись напрямую). Добавлены специфичные коды плана: `PreAuthRequired`, `AuthFailed`, `PairingRequired`, `PairingGrantInvalid`, `PairingGrantExpired`, `AdapterAlreadyConnected`, `AdapterInstanceMismatch`, `AdapterNotReady`, `PermissionDenied`, `MutatingCommandDenied`, `OperationBusy`, `OperationNotFound`, `OperationTimeout`, `OperationInterrupted`, `DuplicateOperation`, `OperationException`, `StorageUnavailable`, `StateMismatch`, `ContextBlocked`, `ComCallFailed`, `InvalidStateTransition`, `DuplicateRequestId`.
-- **`PilOperationStatuses`:** ровно `Completed = "Completed"`, `Cancelled = "Cancelled"`, `Interrupted = "Interrupted"`, `Failed = "Failed"`. Отдельный класс, `OperationOutcomes` (`Succeeded`/`Cancelled`) не тронут и не используется. В комментарии XML и кода прямо указано, что `Failed` и `Interrupted` не исключают частичных изменений модели. Дополнительный маленький предикат `IsTerminal(string)` проверяет только эти 4 терминальных значения.
-- **`PilConnectionStates`:** ровно `Disconnected`, `PreAuth`, `Authenticated`, `Registering`, `Ready`, `Suspended`, `Stopping` (7 значений плана C.3), предикат `IsKnown(string)`.
-
-### `PilPayloads.cs` — 14 DTO по таблице C.3
-Все классы `public sealed class`, помечены `[DataContract(Namespace = "urn:solidpilot:pil")]`, все свойства имеют явный `Order` в `[DataMember]`, опциональные поля — с `EmitDefaultValue = false`. Поле `IsMutating` отсутствует (проверено и Grep, и рефлексией).
-
-| DTO | Поля (порядок `Order`) |
-|---|---|
-| `PilHelloPayload` | `AdapterKind`, `AdapterInstanceId`, `ClientNonce`; опционально `AdapterId`, `BridgeInstanceId`, `ClientVersion` |
-| `PilChallengePayload` | `AdapterInstanceId`, `ServerNonce`; опционально `ServerProof` |
-| `PilAuthResponsePayload` | `AdapterInstanceId`, `ClientProof`; опционально `PairingGrant` |
-| `PilAuthResultPayload` | `Success` (`bool`), `AdapterInstanceId`, `State`; опционально `AdapterId`, `ErrorCode`, `Message` |
-| `AdapterRegistrationPayload` | `AdapterId`, `AdapterInstanceId`, `AdapterKind`, `ContractVersion` (`int`), `BridgeInstanceId`; опционально `Capabilities` (`List<string>`), `PackageVersion`, `CadRevision` |
-| `AdapterRegistrationResultPayload` | `Accepted` (`bool`), `AdapterId`, `AdapterInstanceId`, `State`; опционально `HostSessionId`, `ErrorCode`, `Message` |
-| `AdapterConnectionStatePayload` | `AdapterId`, `AdapterInstanceId`, `HostLinkState`, `AddInLinkState`, `OverallState`, `TimestampUtc`; опционально `BridgeInstanceId`, `SwRevision`, `ErrorCode` |
-| `PilPingRequestPayload` | `Message`; опционально `SenderTimestampUtc` |
-| `PilPingResponsePayload` | `Echo`, `ResponderRole`, `RespondedUtc`; опционально `SenderTimestampUtc` |
-| `PilGetCadStatusRequestPayload` | `OperationId` (`string` GUID), `IncludeActiveDocument` (`bool`) — только 2 поля, read-only запрос |
-| `PilGetCadStatusResponsePayload` | `OperationId`, `Status`, `ModelStateUnknown` (`bool`), `CompletedUtc`; опционально `ErrorCode`, `ErrorMessage`, `SwRevision`, `SwProcessId` (`int?`), `StartupCompleted` (`bool?`), `ActiveDocumentTitle`, `ActiveDocumentKind`, `ActiveDocumentSaveFlag` (`bool?`), `CommandInProgress` (`bool?`), `StartedUtc` |
-| `PilCancelOperationPayload` | `OperationId`; опционально `Reason` |
-| `PilLinkEventPayload` | `EventKind`, `WhichLink`, `TimestampUtc`; опционально `Reason` |
-| `PilErrorPayload` | `ErrorCode`, `Message` (связь с запросом — через `IpcEnvelope.RequestId`) |
-
-### `PilMessageCodec.cs` — типизированный кодек PIL
-- Собственный закрытый `Dictionary<string, Type>` (порядковое сравнение `StringComparer.Ordinal`) из 14 пар `MessageType` → DTO.
-- Публичные методы:
-  - `Create<TPayload>(string messageType, string requestId, TPayload payload)` — проверяет непустой `requestId` (`ArgumentException`), что `messageType` есть в PIL-карте и `IsKnown` (иначе `IpcProtocolException` с `UnknownMessageType`), точное совпадение типа `payload` (иначе `ArgumentException`). Создаёт `IpcEnvelope` с `ProtocolVersion = PilProtocol.ProtocolVersion`, новым `MessageId` (`Guid.NewGuid().ToString("N")`), `ConversationId = null` и сериализованным `Payload` через `DataContractJsonSerializer` в строку UTF-8 (кодируется без BOM при `Encode`).
-  - `ValidateEnvelope(IpcEnvelope)` — полностью собственная проверка: `null` → `InvalidEnvelope`; `ProtocolVersion != PilProtocol.ProtocolVersion` → `UnsupportedProtocolVersion`; пустой `MessageId` или пустой `RequestId` → `InvalidEnvelope`; `!PilMessageTypes.IsKnown(envelope.MessageType)` → `UnknownMessageType`. **Не вызывает `IpcMessageCodec.ValidateEnvelope` и не обращается к `IpcMessageTypes`.**
-  - `GetPayload<TPayload>(IpcEnvelope)` — вызывает собственный `ValidateEnvelope`, проверяет совпадение `GetPayloadType` с `typeof(TPayload)` (`PayloadTypeMismatch`), непустоту `Payload` и **начало JSON с символа `{` после пробелов** (корень должен быть JSON-объектом — отклоняет массивы/скаляры), затем десериализует `DataContractJsonSerializer` (`typeof(TPayload)`), оборачивая ошибки чтения в `IpcProtocolException` `InvalidPayload` (без `OutOfMemoryException` глушения — оно не перехватывается).
-  - `GetPayloadType(string messageType)` — возвращает тип DTO из PIL-карты или `null` (только чтение карты).
-  - `Encode(IpcEnvelope)` и `DecodeEnvelope(byte[])` — используют `IpcMessageCodec.Encode`/`DecodeEnvelope`, которые работают только с конвертом `IpcEnvelope` и **не вызывают проверку типов сообщений UI IPC** (проверено по коду и тестами: конверт `PilPing` сериализуется/десериализуется и принимается нашей валидацией, но отклоняется старым `IpcMessageCodec.ValidateEnvelope`).
-
-## 4. Результаты сборки (фактически выполненные команды)
-
-Все команды сборки выполнялись **по пути к конкретному `.csproj`** (никогда по `SolidPilot.sln`), с переменными `DOTNET_CLI_TELEMETRY_OPTOUT=1`, `DOTNET_NOLOGO=1`, `DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1` и без скачивания пакетов (использовался локальный кэш NuGet `netstandard.library 2.0.3` и установленные targeting packs SDK):
-
-1. Сборка Contracts (команда задания §7.1):
-   `dotnet build src/SolidPilot.Contracts/SolidPilot.Contracts.csproj -c Release` (и финальная пересборка `--no-restore` после правки файлов)
-   - Результат: **Сборка успешно завершена**, **Предупреждений: 0, Ошибок: 0**, exit code **0**.
-   - Выход: `src/SolidPilot.Contracts/bin/Release/netstandard2.0/SolidPilot.Contracts.dll`.
-2. Сборка внешнего runner (команда задания §7.2):
-   `dotnet build integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj -c Release` (финальная пересборка `--no-restore`)
-   - Результат: **Сборка успешно завершена**, **Предупреждений: 0, Ошибок: 0**, exit code **0**.
-   - Выход: `integrations/solidworks/tests/Pil.G1.Contracts.Tests/bin/Release/net10.0/Pil.G1.Contracts.Tests.exe` (+ `.dll`).
-3. Проверка состава ссылок runner: в `.csproj` runner присутствует единственный `ProjectReference` на `SolidPilot.Contracts.csproj` и **ноль** `PackageReference`. В `project.assets.json` runner массив ключей `libraries` (и целевой секции `targets.net10.0`) состоит ровно из одного элемента — `SolidPilot.Contracts/1.0.0`: ни одного NuGet-пакета в графе зависимостей нет (проверено чтением JSON после restore).
-4. Сборочные каталоги `bin` и `obj` проверены через `git check-ignore` — все игнорируются существующим `.gitignore` и не попадают в `git status`.
-
-## 5. Результаты тестов (процесс запускался фактически)
-
-Тесты запускались выполнением собранного исполняемого файла `integrations/solidworks/tests/Pil.G1.Contracts.Tests/bin/Release/net10.0/Pil.G1.Contracts.Tests.exe`. Все тесты работают исключительно в памяти процесса (`MemoryStream`, `byte[]` и собственный `ChunkedReadStream` над массивом `byte[]`). Внешних процессов, файлов тестов, Named Pipes, сокетов, COM, SQLite или обращений к Credential Manager в коде runner нет.
-
-### Финальный прогон (после всех правок — код и комментарии идентичны финальным файлам)
-- **Exit code:** `0`
-- **Итог:** **Passed = 931, Failed = 0, Total = 931**
-
-| № | Набор тестов (группа) | Passed | Failed | Что проверяется |
+| DTO (`MessageType`) | Обязательные строки (не `null`, не пустые/пробельные) | Обязательные GUID (`Guid.TryParse` + lowercase `"D"`) | Обязательные значения (`bool`/`int`, наличие ключа по `IsRequired`) | Необязательные поля (не обязательны; `null` пропускается) |
 |---|---|---|---|---|
-| 1 | Registry and separation from UI IPC types | 100 | 0 | Ровно 14 типов PIL, уникальность, `IsKnown` true в PIL и **false** для каждого из 14 в `IpcMessageTypes.IsKnown`; неизвестные и UI-типы не проходят `IsKnown`; 14 уникальных DTO в карте кодека |
-| 2 | PreAuth whitelist (`IsPreAuthAllowed`) | 33 | 0 | `IsPreAuthAllowed` истинен только для `PilHello` и `PilAuthResponse` и ложен для остальных 12 типов PIL и явно перечисленных `PilGetCadStatus`, `AdapterRegistration`, `HostShutdownRequest`, `SetApiKeyRequest`, `ChatCompletionRequest`, пустых/null; отдельная проверка серверных ответов `PreAuth` |
-| 3 | Direction tables (`IsDirectionAllowed`) | 91 | 0 | Корректность таблиц направлений на 4 плечах и запрет неверных направлений: запрет команд (`PilGetCadStatus`, `PilCancelOperation`) от AddIn/в сторону от Host; `AdapterRegistration` только `BridgeToHost`, результат только `HostToBridge`; правила handshake направлений клиент↔сервер; запрет неизвестных направлений и UI типов |
-| 4 | Status and state constants | 50 | 0 | Точные строки `Completed`/`Cancelled`/`Interrupted`/`Failed`, отличие от `OperationOutcomes.Succeeded`; константы `PilProtocol`; 7 значений `PilConnectionStates`; уникальность и непустота кодов `PilErrorCodes` и совпадение строк кода `FrameTooLarge` с фреймингом |
-| 5 | Structural DTO invariants | 320 | 0 | Рефлексией проверено: ровно 14 `DataContract` классов в `SolidPilot.Contracts.Pil` с namespace `urn:solidpilot:pil`, все `sealed`, уникальные `Order` в `[DataMember]`, **ни одного свойства `IsMutating`** и ни одного свойства с типами из `SolidWorks`/`Pipes`/`Sqlite`/`System.Data`/`Newtonsoft`; ссылки сборки Contracts только на BCL |
-| 6 | DTO serialization round-trips | 250 | 0 | Round-trip всех **14 DTO** через `Create → Encode → IpcFraming → DecodeEnvelope → ValidateEnvelope → GetPayload` с рефлексивным сравнением каждого поля: кириллица, кавычки, апострофы, `\n`, `\r\n`, табы, служебные символы, суррогатные пары/юникод (`😀漢字🚀`); `bool?` и `int?` в значениях `null`, `true`/`false`, `0`, положительные и отрицательные числа; `""` пустые строки не теряются; отсутствие UTF-8 BOM; отсутствие опциональных null-полей в JSON |
-| 7 | PilMessageCodec independence and negative validation | 34 | 0 | **Валидный `PilPing` принимается `PilMessageCodec` и отклоняется старым `IpcMessageCodec` (`UnknownMessageType`), после чего PIL-кодек продолжает принимать его**; обратная изоляция (UI `PingRequest`/`HostShutdownRequest` отклоняются PIL-кодеком); отказ null конверта, неверной версии протокола, пустых `MessageId`/`RequestId`/`MessageType`; `PayloadTypeMismatch`; `InvalidPayload` для null/пустых/битых JSON, массивов `[1,2,3]`, чисел `123` и строкового значения там, где ожидается `bool` |
-| 8 | Framing `IpcFraming` in-memory cases | 53 | 0 | Дробное чтение заголовка и тела кусками по 1, 2, 3, 7 и 13 байт (включая кадр ~64 КБ); два кадра подряд в одном потоке + EOF; чистый EOF на пустом потоке (`null`); обрыв заголовка на 1/2/3 байтах (`IOException`); обрыв тела с 0/5/19 байтами из 20 (`IOException`); длина `0` (`InvalidFrameLength`); длины свыше 1 MiB (`MaxMessageBytes+1`, 10 МБ, `int.MaxValue` и `uint.MaxValue = 4 294 967 295`) отклоняются как `FrameTooLarge` **до выделения тела** (проверено измерением `GC.GetAllocatedBytesForCurrentThread()` — выделение меньше 64 КБ); принятие ровно `MaxMessageBytes` (1 MiB) и целостность данных; `WriteFrameAsync` отклоняет > 1 MiB; неверная версия протокола после чтения кадра из потока; несовпадение типа payload после чтения кадра из потока (`PayloadTypeMismatch` и `InvalidPayload`) |
-| **ИТОГО** | | **931** | **0** | |
+| `PilHelloPayload` (`PilHello`) | `AdapterKind`, `ClientNonce` | `AdapterInstanceId` | — | `AdapterId` (GUID если задан), `BridgeInstanceId` (GUID если задан), `ClientVersion` |
+| `PilChallengePayload` (`PilChallenge`) | `ServerNonce` | `AdapterInstanceId` | — | `ServerProof` |
+| `PilAuthResponsePayload` (`PilAuthResponse`) | `ClientProof` | `AdapterInstanceId` | — | `PairingGrant` |
+| `PilAuthResultPayload` (`PilAuthResult`) | `State` | `AdapterInstanceId` | `Success` (`bool`) | `AdapterId` (GUID если задан), `ErrorCode`, `Message` |
+| `AdapterRegistrationPayload` (`AdapterRegistration`) | `AdapterKind` | `AdapterId`, `AdapterInstanceId`, `BridgeInstanceId` | `ContractVersion` (`int`) | `Capabilities` (теперь без дефолт-списка), `PackageVersion`, `CadRevision` |
+| `AdapterRegistrationResultPayload` (`AdapterRegistrationResult`) | `State` | `AdapterId`, `AdapterInstanceId` | `Accepted` (`bool`) | `HostSessionId` (GUID если задан), `ErrorCode`, `Message` |
+| `AdapterConnectionStatePayload` (`AdapterConnectionState`) | `HostLinkState`, `AddInLinkState`, `OverallState`, `TimestampUtc` | `AdapterId`, `AdapterInstanceId` | — | `BridgeInstanceId` (GUID если задан), `SwRevision`, `ErrorCode` |
+| `PilPingRequestPayload` (`PilPing`) | `Message` | — | — | `SenderTimestampUtc` |
+| `PilPingResponsePayload` (`PilPingResponse`) | `Echo`, `ResponderRole`, `RespondedUtc` | — | — | `SenderTimestampUtc` |
+| `PilGetCadStatusRequestPayload` (`PilGetCadStatus`) | — | `OperationId` | `IncludeActiveDocument` (`bool`) | — |
+| `PilGetCadStatusResponsePayload` (`PilGetCadStatusResponse`) | `Status`, `CompletedUtc` | `OperationId` | `ModelStateUnknown` (`bool`) | `ErrorCode`, `ErrorMessage`, `SwRevision`, `SwProcessId` (`int?`), `StartupCompleted` (`bool?`), `ActiveDocumentTitle`, `ActiveDocumentKind`, `ActiveDocumentSaveFlag` (`bool?`), `CommandInProgress` (`bool?`), `StartedUtc` |
+| `PilCancelOperationPayload` (`PilCancelOperation`) | — | `OperationId` | — | `Reason` |
+| `PilLinkEventPayload` (`PilLinkEvent`) | `EventKind`, `WhichLink`, `TimestampUtc` | — | — | `Reason` |
+| `PilErrorPayload` (`PilError`) | `ErrorCode`, `Message` | — | — | — |
 
-### Честная запись о промежуточном прогоне и устранённых причинах (не скрывалось)
-- Первый запуск runner после первой сборки завершился с **exit code 1** (тесты в группах 1–5 прошли, были сбои в группах 6 и 7). Причины были выяснены и не маскировались:
-  1. **Ошибка в коде самого теста:** вспомогательная проверка `RoundTrip` требовала присутствия строки namespace `urn:...` в тексте JSON конверта, однако `DataContractJsonSerializer` для простых неполиморфных DTO не вставляет namespace в JSON. Проверка в тесте исправлена на содержательную — строгая валидность UTF-8 без BOM, корень JSON-объекта `{` и наличие `RequestId`/`MessageType` в JSON.
-  2. **Реальное поведение `DataContractJsonSerializer`:** при чтении JSON-массива `[1,2,3]` как класса DTO сериализатор не выбросил исключение (вернул объект вместо ошибки формата). В производственный метод `PilMessageCodec.GetPayload` (разрешённый файл `PilMessageCodec.cs`) добавлена структурная проверка корня JSON-объекта (`TrimStart()[0] == '{'`), после чего массивы и скаляры надёжно отклоняются с кодом `InvalidPayload`.
-- Дополнительно убрано слово `IsMutating` из поясняющего комментария в `PilPayloads.cs`, чтобы любой прямой Grep по папке `Pil` не находил этого слова даже в комментарии. После правок выполнена полная пересборка обоих проектов (`0` ошибок, `0` предупреждений) и повторный прогон — **931 из 931 passed, 0 failed**.
+Итого по 14 DTO: **41 обязательное поле**, из которых **36 строковых** (14 из них — GUID-поля, остальные 22 — обычные обязательные строки) и **5 нестроковых** (`Success`, `ContractVersion`, `Accepted`, `IncludeActiveDocument`, `ModelStateUnknown`). Обязательных GUID-полей ровно **14** (по 1 `AdapterInstanceId` в `PilHello`/`PilChallenge`/`PilAuthResponse`/`PilAuthResult` = 4; 3 GUID в `AdapterRegistration` и 2 в `AdapterRegistrationResult` и 2 в `AdapterConnectionState` = 7; по 1 `OperationId` в `PilGetCadStatusRequest`/`PilGetCadStatusResponse`/`PilCancelOperation` = 3; 4+7+3 = 14). Необязательных GUID-полей ровно **5** (`PilHello.AdapterId`, `PilHello.BridgeInstanceId`, `PilAuthResult.AdapterId`, `AdapterRegistrationResult.HostSessionId`, `AdapterConnectionState.BridgeInstanceId`).
 
-## 6. Подтверждение неизменности существующих файлов и проектов
+### Какие идентификаторы проверяются как GUID, а какие — нет
+- **Проверяются как канонический lowercase GUID** (при обязательности — обязательно, при необязательности — если значение не `null`):
+  - `AdapterInstanceId` (везде), `AdapterId` (везде), `BridgeInstanceId` (везде), `HostSessionId` (необязательное в `AdapterRegistrationResult`), `OperationId` (в трёх DTO запроса/ответа статуса и отмены).
+  - Основание: C.3 (`string` GUID в ключевых строках) и таблица идентификаторов C.4 (`AdapterId`, `AdapterInstanceId`, `BridgeInstanceId`, `HostSessionId` — GUID по определению C.4; `OperationId` — `string GUID` в C.3 для `PilGetCadStatusRequestPayload` и `PilCancelOperationPayload`, один и тот же ID используется в `PilGetCadStatusResponsePayload`).
+  - **Правило для необязательных GUID-полей:** значение `null` (или ключ отсутствует) допускается; если значение задано (`!= null`), оно обязано быть непустой канонической lowercase GUID-строкой (пустая строка `""` для заданного GUID-поля отклоняется, чтобы не путать «нет ссылки» и «битая ссылка»).
+- **НЕ проверяются как GUID** (применяется только непустота для обязательных строк или ничего для необязательных): `ClientNonce`, `ServerNonce`, `ClientProof`, `ServerProof`, `AdapterKind`, `State`, `Status`, `Message`, `Echo`, `Reason`, `EventKind`, `WhichLink`, `TimestampUtc`, `CompletedUtc`, `StartedUtc`, `RespondedUtc`, `SenderTimestampUtc`, `ErrorCode`, `ErrorMessage`, `SwRevision`, `ActiveDocumentTitle`, `ActiveDocumentKind`, `ClientVersion`, `PairingGrant`, `PackageVersion`, `HostLinkState`, `AddInLinkState`, `OverallState`, `LinkState`-строки.
+- **Идентификаторы конверта `IpcEnvelope` (`MessageId`, `RequestId`)** вне GUID-правила C.2: остаются проверяемыми как непустые строки в `ValidateEnvelope` ровно как раньше (не менялись, поскольку существующий `MessageId` создаётся в формате `"N"` и менять его нельзя по запрету изменения старых контрактов).
+- Дополнительно по `GetPayload` сохранены прежние проверки: корректный конверт (версия `PilProtocol.ProtocolVersion`, непустые `MessageId`/`RequestId`, известный PIL `MessageType`), совпадение `MessageType` с запрашиваемым типом `GetPayload<T>` (`PayloadTypeMismatch`), непустой `Payload` с корнем JSON-объекта `{` (`InvalidPayload`).
 
-Проверено вычислением SHA-256 файлов после реализации и сравнением с хэшами, снятыми до начала работы:
-- **`SolidPilot.sln` и все 4 `.csproj` побайтово не изменились** (SHA-256 ниже — точно совпадают с хэшами до начала G-1):
+## 4. Изменённые файлы (перечень)
 
-| Файл | SHA-256 (до = после) |
-|---|---|
-| `SolidPilot.sln` | `d348da012c908fe8d7a938fce797d20153b964d9cea0819eb8d00d74bec5c2c4` |
-| `src/SolidPilot.Contracts/SolidPilot.Contracts.csproj` | `b0eb7f2f0253dcc94b1cf3c073ca94c3705009d53ef1727b7fe77c4cc1d61619` |
-| `src/SolidPilot.Core/SolidPilot.Core.csproj` | `9f9f294b3169d61c9c135ed1802f9af8947a28d4fb41ea6eea3c8f4241c80838` |
-| `src/SolidPilot.ApplicationHost/SolidPilot.ApplicationHost.csproj` | `b396e593a5e1e39080a66811985a943d3cc7742360a7d595ea41545cafb88ac0` |
-| `src/SolidPilot.UI/SolidPilot.UI.csproj` | `bd1aa849a77f6214125f44e3545a3480083c677794463edf76de3e2c3c4b9e92` |
+Изменены **только** разрешённые файлы кода и теста, плюс явно запрошенный отчёт:
 
-- **Все 47 ранее существовавших `.cs` файлов в `src/` не изменены:** объединённая контрольная сумма SHA-256 списка «путь + хэш» по этим 47 файлам совпадает с исходной (`d8077ef6fffb4d47520de8be677a84b000b7f8bb6f1c36443f4fd486ed0fc08f`).
-- **Все 249 ранее существовавших не-сборочных файлов рабочей копии** (исходники, документы, управляющие документы, `_reference`, отчёты, `.mcp.json`, `.gitignore` и т.д., вне `bin`/`obj`/`.git`/`.vs`) имеют суммарную контрольную сумму, точно равную контрольной сумме до реализации (`5c020d1545854abb2c026190507fbff9daa9cef28bf3439441ce171d29946b65`) — **0 изменённых, 0 удалённых старых файлов**.
-- `CLAUDE.md` не изменён: SHA-256 `e202079cf2c227bdff22445623dad525e2b22df78847762baeb9fcd64cc04fef` до и после совпадает.
-- Проверка Grep по новой папке `src/SolidPilot.Contracts/Pil` на паттерны `SolidWorks|InteropServices|Marshal|System\.IO\.Pipes|Sqlite|IsMutating|Newtonsoft` — **0 совпадений** (критерий 5 плана G-1 подтверждён напрямую Grep).
-- **Запреты соблюдены:** не запускались SOLIDWORKS, COM, Pairing, секреты/HMAC не реализовывались, Credential Manager и пользовательская SQLite не открывались, `Program.cs` и UI IPC не менялись, G-2/G-3 не начинались. GitHub и удалённые Git-операции (`fetch`/`pull`/`push`) не использовались.
+1. `src/SolidPilot.Contracts/Pil/PilPayloads.cs` — добавлен `IsRequired = true` обязательным полям C.3; убрана инициализация `= new List<string>()` у опционального `AdapterRegistrationPayload.Capabilities`; состав и порядок полей не менялись.
+2. `src/SolidPilot.Contracts/Pil/PilMessageCodec.cs` — добавлен вызов `ValidatePayloadSemantics` над результатом десериализации в `GetPayload` и приватные проверки `RequireNonEmptyString`, `RequireCanonicalGuid`, `ValidateOptionalGuid`, `IsCanonicalLowercaseGuid` (архитектура статического кодека и публичные сигнатуры не менялись).
+3. `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs` — два прежних позитивных теста с пустой обязательной строкой (`Message = ""` у `PilPingRequestPayload` и `Echo = ""` у `PilPingResponsePayload`) исправлены на непустые строки (так как пустые обязательные строки теперь обязаны отклоняться); добавлена группа 9 отрицательных и структурных тестов на замечания и вспомогательные методы. Изменена только ожидаемая константа счётчика внутреннего счётчика самопроверки (см. п. 6 ниже про честную историю прогонов).
+4. `Report_G-1 - Contracts и DTO.md` — обновлён настоящий отчёт (явно разрешено §10 задания).
 
-## 7. Сопоставление факта с каждым критерием G-1 (план и задание §5/§7)
+**Файлы, которые намеренно НЕ менялись:**
+- `src/SolidPilot.Contracts/Pil/PilProtocol.cs` — **не менялся вообще** (SHA-256 `4259087bae7574a884974f8c2046f2d8946b2c7a4d87c809a29493753c55626b` до и после совпадает; `DefaultCommandTimeoutSeconds = 30` сохранено).
+- `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj` — **не менялся** (SHA-256 `4e4c2892d5eae5a9f97d5fd5673dace2499399093f21c0f855a83d8d2ae31b2c` не изменён, NuGet и ссылки не добавлялись; в тестах использован только `System.Text.Json.Nodes` из встроенного BCL рантайма `net10.0`).
+- `SolidPilot.sln`, все 4 `.csproj`, старые UI IPC contracts/codec, `Core`, `ApplicationHost`, `UI`, `CLAUDE.md` и план `Этап 0..._V1.md` — **не менялись** (подтверждено хэшами и `git diff`).
 
-| Критерий | Статус | Доказательство / фактический результат |
-|---|---|---|
-| 1. Успешная сборка Contracts и внешнего runner без новых NuGet-пакетов и без изменения `.sln` | **Выполнен** | Обе сборки `dotnet build <конкретный .csproj> -c Release` завершились с exit code `0`, 0 ошибок, 0 предупреждений; новых NuGet-пакетов нет; SHA-256 `.sln` и 4 `.csproj` побайтово равны начальным |
-| 2. Для каждого типа из `PilMessageTypes` проверено `IsKnown == true` и `IpcMessageTypes.IsKnown(...) == false` | **Выполнен** | Проверено циклом для всех 14 типов в группе 1 (`Passed = 100` с учётом уникальности и наличия маппингов) |
-| 3. В `PreAuth` проходят только `PilHello` и `PilAuthResponse` (явный запрет `PilGetCadStatus`, `AdapterRegistration`, `HostShutdownRequest`, `SetApiKeyRequest`, `ChatCompletionRequest`) | **Выполнен** | `IsPreAuthAllowed` возвращает `true` только для этих двух типов; все явно перечисленные запрещённые и 12 остальных PIL типов дают `false` (группа 2, `Passed = 33, Failed = 0`) |
-| 4. Все DTO сериализуются/десериализуются через `PilMessageCodec` (`DataContractJsonSerializer`, UTF-8 без BOM) с сохранением строк, кириллицы, кавычек, переносов строк, спецсимволов и `bool?`/`int?`; статусы побуквенно равны `Completed`/`Cancelled`/`Interrupted`/`Failed` и не совпадают с `OperationOutcomes.Succeeded` | **Выполнен** | Группа 4 (`50/50`) проверила побуквенные значения статусов и отличие от `Succeeded`; группа 6 (`250/250`) проверила round-trip всех 14 DTO со всеми требуемыми строками, юникодом, nullable значениями (`null`, `0`, `false`, `true`, отрицательные) и отсутствием BOM (проверка первых 3 байтов + строгий `UTF8Encoding(false, true)`) |
-| 5. В исходниках `src/SolidPilot.Contracts/` отсутствуют ссылки на `SolidWorks`, COM, `System.IO.Pipes` и `Microsoft.Data.Sqlite` (проверка Grep) | **Выполнен** | Grep по новой папке `Pil` на `SolidWorks`, `InteropServices`, `Marshal`, `System.IO.Pipes`, `Sqlite` (а также `IsMutating`/`Newtonsoft`) — 0 совпадений; рефлексивная проверка сборки в группе 5 подтвердила отсутствие запрещённых ссылочных сборок и типов свойств |
-| Задание §4: `PilProtocol`, закрытый `PilMessageTypes`, `PilErrorCodes`, `PilOperationStatuses`, `PilConnectionStates`, DTO по таблицам C, `IsPreAuthAllowed`, таблицы допустимых направлений, типизированный `PilMessageCodec` без старого UI кодека для проверки PIL, структурные поля handshake и `PairingGrant` | **Выполнен** | Все перечисленные типы и предикаты реализованы в трёх файлах `Pil/`; отдельные `IsPreAuthAllowed` (строго 2 типа) и таблица направлений `IsDirectionAllowed`; проверка кодека на независимость от старого UI кодека пройдена |
-| Задание §5.5–5.6 и G-1: тест валидного `PilPing` через PIL-кодек без передачи на проверку старому UI IPC кодеку; все 7 сценариев framing + версия протокола + несовпадение типа payload | **Выполнен** | Группа 7 специально проверяет принятие `PilPing` нашим кодеком и `UnknownMessageType` в старом `IpcMessageCodec.ValidateEnvelope` на тех же байтах конверта; группа 8 покрывает все перечисленные случаи фрейминга, включая отсутствие большого выделения памяти при сверхлимитной длине и оба варианта несовпадения типа/формата payload (`PayloadTypeMismatch` и `InvalidPayload`) |
-| Задание §6: жёсткие запреты на изменения существующих файлов, коммиты, G-2/G-3, SOLIDWORKS/COM/Pairing | **Выполнено** | Изменены только новые разрешённые файлы (все существующие tracked файлы не изменены — `git diff` и `git diff --cached` пусты), коммиты не создавались, G-2 и G-3 не начинались |
+## 5. Результаты сборки и полного тестирования (фактически выполненные)
 
-## 8. Итоговый `git status` и состояние Git
+### Внешнее событие среды во время задачи (важно для понимания версий SDK и промежуточных ошибок)
+Во время работы **внешний Visual Studio Installer** (запущен не мной — процессы `setup.exe` стартовали в 12:06, `msiexec.exe` в 12:12) начал переустанавливать системный .NET SDK в `C:\Program Files\dotnet` (ранее был SDK `10.0.401` и runtime `10.0.12`; сейчас установлен SDK **`11.0.101`** и рантайм **`Microsoft.NETCore.App` `10.0.16`**). На пике замены папок `sdk`/`packs` первая попытка сборки не смогла найти целый SDK (`sdk-not-found`, `sdk\10.0.302` содержала лишь 1 файл до распаковки). Процессы установщика **не останавливались и не трогались мной**. После того как SDK `11.0.101` и targeting packs `10.0.16` были полностью распакованы и стабильны, сборка выполнена успешно на новом системном SDK. Установка Visual Studio по завершению замеров оставляла ещё 2 служебных процесса установщика, но папки SDK и packs были стабильны и сборка/тесты прошли воспроизводимо и детерминированно.
 
-Ветка: `main`. Локальный `HEAD` после работы: `9a546dc369739bf822b4e41fd054c6ee0bd83a71` (не менялся — коммитов я не создавал).
-Команды проверки: `git diff` (tracked) — **пустой**; `git diff --cached` — **пустой** (ничего не добавлено в индекс).
+### Сборка на финальных файлах
+- Команды сборки шли строго по `.csproj` (не по `.sln`), без скачивания новых пакетов и без MSBuild-серверов (чтобы исключить влияние перезапуска серверов MSBuild после обновления SDK):
+  - `dotnet build src/SolidPilot.Contracts/SolidPilot.Contracts.csproj -c Release --ignore-failed-sources --disable-build-servers` → **Сборка успешно завершена, Предупреждений: 0, Ошибок: 0, exit code = 0**.
+  - `dotnet build integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj -c Release --ignore-failed-sources --disable-build-servers` → **Сборка успешно завершена, Предупреждений: 0, Ошибок: 0, exit code = 0**.
+- Проверка `project.assets.json` runner после restore: список `libraries` содержит только `['SolidPilot.Contracts/1.0.0']` — ни одного NuGet-пакета в графе зависимостей нет.
+
+### Полный прогон тестового runner на финальных файлах
+Запущен собранный `Pil.G1.Contracts.Tests.exe`. Все тесты выполняются только в памяти процесса (`MemoryStream`, `byte[]`, поток дробного чтения над массивом), без файловой БД, пользовательских данных, SOLIDWORKS, COM, сети, Named Pipes и внешних процессов.
+
+**Итог: Passed = 1619, Failed = 0, Total = 1619. Exit code = 0.**
+
+| Группа | Passed | Failed | Что проверено |
+|---|---|---|---|
+| 1. Реестр типов и отделение от UI IPC | 100 | 0 | 14 типов PIL известны PIL и неизвестны `IpcMessageTypes`, отсутствие UI-типов |
+| 2. Белый список `IsPreAuthAllowed` | 33 | 0 | До аутентификации разрешены только `PilHello` и `PilAuthResponse` |
+| 3. Таблицы направлений `IsDirectionAllowed` | 91 | 0 | Допустимые направления по плечам, запреты направления команд AddIn и `AdapterRegistration` |
+| 4. Статусы и константы | 50 | 0 | Статусы `Completed`/`Cancelled`/`Interrupted`/`Failed`, отличие от `Succeeded`, коды ошибок |
+| 5. Структурные инварианты DTO (рефлексия) | 320 | 0 | `[DataContract]`, `sealed`, `Order`, отсутствие `IsMutating` и запрещённых типов/ссылок |
+| 6. Round-trip всех 14 DTO | 250 | 0 | Сериализация/десериализация всех 14 DTO, кириллица/кавычки/переносы строк/спецсимволы, `bool?`/`int?` (`null`, `0`, `false`, значения), UTF-8 без BOM — **не сломаны новыми проверками** |
+| 7. Независимость кодека и валидация конверта | 34 | 0 | `PilPing` принимается PIL-кодеком и отклоняется UI-кодеком, версии конверта, пустые `MessageId`/`RequestId`, `PayloadTypeMismatch`, битый JSON/массивы |
+| 8. Framing в памяти | 53 | 0 | Дробное чтение заголовка и тела, два кадра подряд, чистый EOF, обрывы, длина 0 и свыше 1 MiB без выделения буфера, точные 1 MiB, версия протокола и несовпадение типа/формата payload — **не сломаны** |
+| 9. **Новая группа устранения замечаний** | **688** | **0** | **Все новые отрицательные и позитивные проверки обязательных полей, GUID и `Capabilities` (детали ниже)** |
+| **ИТОГО** | **1619** | **0** | |
+
+#### Состав группы 9 (688 проверок)
+- **Совпадение `IsRequired`/`EmitDefaultValue` с точным списком C.3** — для всех 14 DTO отражённые списки обязательных полей сверены с явно зашитым в тесте эталоном C.3 (так проверяется и то, что «не все поля сделаны обязательными», и что ни одно опциональное поле не помечено обязательным, а все обязательные сохраняют `EmitDefaultValue = true`).
+- **Отсутствие обязательного поля в JSON:** для каждого из **41** обязательного поля по всем 14 DTO ключ полностью удаляется из валидного JSON (`JsonNode.Remove`, проверяется `ContainsKey == false`) и тестируется в двух вариантах образца — с `bool = false`/`int = 0` и с `bool = true`/`int = 7` (чтобы исключить ложное прохождение из-за совпадения со значением по умолчанию). Всего **82** отрицательных случая — **все 82 отклонены с `InvalidPayload`**. Проверено также, что при **наличии** явных значений `false` и `0` сообщения успешно принимаются.
+- **Обязательные строковые поля = `null` / `""` / `"   "`:** для всех **36** обязательных строковых полей проверены три значения в JSON (причём для `null` проверено, что ключ присутствует в JSON с явным `null`, а не удалён) — **36 × 3 = 108** отрицательных случаев — **все 108 отклонены с `InvalidPayload`**.
+- **Формат идентификаторов (GUID):**
+  - Для обязательных GUID-полей `OperationId` и `AdapterInstanceId` прогнано **13 разных плохих значений × 2 поля = 26 отрицательных случаев** — **все 26 отклонены с `InvalidPayload`**: не-GUID строки, `null`, пустые/пробельные, верхний регистр GUID, формат `N` без дефисов, `{...}` (`B`), `(...)` (`P`), строка с лидирующим и с хвостовым пробелом. Дополнительно в 108 случаях `null`/`""`/`"   "` по всем 36 обязательным строкам GUID-поля также были среди них.
+  - Канонический lowercase GUID проверен позитивно (`Guid.TryParse` и совпадение с `ToString("D")`).
+- **Необязательные GUID-поля:** для всех 5 необязательных GUID-полей проверено: `null`/отсутствие — принимается; канонический lowercase GUID — принимается и сохраняется; `""`, пробелы, не-GUID, верхний регистр и формат `N` при заданном значении — отклоняются (`InvalidPayload`).
+- **Не-GUID строки не проходят GUID-проверку:** поля вроде `ClientNonce`, `AdapterKind`, `TimestampUtc`, `SwRevision`, `State` с произвольными текстами (включая `RichText` со спецсимволами и переносами) успешно принимаются — GUID-проверка на них не распространяется.
+- **`Capabilities`:** дефолт нового объекта `== null` (инициализации списком больше нет); `null` опускается в JSON и при чтении остаётся `null` (не пустым списком); явный `null` в JSON → `null`; явный `[]` → пустой список (`Count == 0`); заполненный список (`"Diagnostic.Ping"`, `"Diagnostic.GetCadStatus"`) → round-trip с точным порядком и значениями. Отсутствие свойства `Capabilities` в `PilHelloPayload` проверено явно.
+- **Корректные сообщения с необязательными полями:** для всех **14 DTO** проведены round-trip двух полных вариантов через `PilMessageCodec.Encode/DecodeEnvelope` и типизированный `GetPayload`: (а) заполнены только обязательные поля (все опциональные отсутствуют/`null`, включая `Capabilities` = `null` и `PairingGrant` = `null`), (б) заполнены и необязательные поля (GUID — каноническими lowercase, строки — `RichText`, списки и nullable значения — непустыми) — полное совпадение всех полей по сравнению.
+
+### Честная история промежуточных сбоев (ничего не скрыто)
+1. **Сбой сборки из-за внешнего установщика SDK:** первая попытка сборки после правок попала в момент перезаписи `C:\Program Files\dotnet\sdk` внешним Visual Studio Installer и завершилась с `sdk-not-found` (exit `-2147450735`). После стабилизации SDK `11.0.101` сборка прошла. Внешние установщики и процессы не останавливались.
+2. **Промежуточный прогон с 1 сбоем счётчика:** первый прогон обновлённого runner дал **Passed = 1618, Failed = 1, Total = 1619** (exit code 1). Единственный сбой был не в коде проверки GUID и не в отклонении неверных GUID, а в **жёстко записанном в тесте ожидаемом числе самих тестов**: массив плохих значений содержал 13 элементов × 2 поля = **26** случаев (все 26 были фактически корректно отклонены и дали 26 успешных проверок `Check`), а в проверке счётчика я ошибочно написал `cases == 28`. Константа исправлена на `cases == invalidGuidValues.Length * 2 && cases == 26` (сами 26 отрицательных проверок на `InvalidPayload` не ослаблялись). Финальный прогон после пересборки — **1619/1619 passed, 0 failed, exit code 0**.
+
+## 6. Подтверждение отсутствия изменений за пределами разрешённого объёма
+
+- `git diff --name-only` (tracked) содержит ровно файлы кода/теста (плюс после записи отчёта сам файл отчёта `Report_G-1 - Contracts и DTO.md`):
+  - `src/SolidPilot.Contracts/Pil/PilPayloads.cs`
+  - `src/SolidPilot.Contracts/Pil/PilMessageCodec.cs`
+  - `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs`
+  - `Report_G-1 - Contracts и DTO.md` (отчёт, разрешённый §10)
+- **SHA-256 побайтово не изменены** (проверены скриптом и совпадают со значениями на старте):
+  - `SolidPilot.sln` (`d348da012c908fe8d7a938fce797d20153b964d9cea0819eb8d00d74bec5c2c4`) и все 4 `.csproj` Solution (`Contracts` `b0eb7f2f…`, `Core` `9f9f294b…`, `ApplicationHost` `b396e593…`, `UI` `bd1aa849…`).
+  - `src/SolidPilot.Contracts/Pil/PilProtocol.cs` (`4259087bae7574a884974f8c2046f2d8946b2c7a4d87c809a29493753c55626b`).
+  - `.csproj` тестового runner (`4e4c2892d5eae5a9f97d5fd5673dace2499399093f21c0f855a83d8d2ae31b2c`).
+  - `CLAUDE.md` (`e202079cf2c227bdff22445623dad525e2b22df78847762baeb9fcd64cc04fef`).
+- Управляющий план `Этап 0. Подготовка Integration Foundation_V1.md`, исходный план, `OQ-V1-01.md`, проекты `Core`, `ApplicationHost`, `UI`, старые UI IPC contracts/codec и SQLite не менялись (также подтверждается `git status`: от них нет ни tracked diff, ни новых untracked файлов).
+- Grep по папке `src/SolidPilot.Contracts/Pil` на `SolidWorks|InteropServices|Marshal|System.IO.Pipes|Sqlite|IsMutating|Newtonsoft` — **0 совпадений**.
+- Не выполнялось: коммиты, индексация (`git add`), изменения в `SolidPilot.sln` или `.csproj`, NuGet-пакеты, G-2/G-3, реальный Pairing, HMAC, подключение к SOLIDWORKS, COM, реальные CAD-операции, GitHub/remote операции. Сборочные папки `bin`/`obj` изменялись стандартно компилятором и игнорируются `.gitignore` (`git check-ignore`).
+
+## 7. Полезные сведения исходного отчёта G-1 (сохранены и актуализированы)
+
+- **Контракты (состав публичных типов G-1):** `PilProtocol`, `PilMessageTypes` (14 строковых типов: `PilHello`, `PilChallenge`, `PilAuthResponse`, `PilAuthResult`, `AdapterRegistration`, `AdapterRegistrationResult`, `AdapterConnectionState`, `PilPing`, `PilPingResponse`, `PilGetCadStatus`, `PilGetCadStatusResponse`, `PilCancelOperation`, `PilLinkEvent`, `PilError` — по одному `MessageType` на конкретный DTO, включая отдельный `PilPingResponse` и `PilGetCadStatusResponse` из списка C.3), `PilErrorCodes`, `PilOperationStatuses` (`Completed`/`Cancelled`/`Interrupted`/`Failed`), `PilConnectionStates` (7 значений).
+- **Кодек `PilMessageCodec`:** собственная закрытая карта `MessageType` → DTO, собственный `ValidateEnvelope` по `PilProtocol.ProtocolVersion` и `PilMessageTypes.IsKnown` (никогда не делегирует проверку старому `IpcMessageCodec.ValidateEnvelope`). Старые `IpcMessageCodec.Encode`/`DecodeEnvelope` используются только для упаковки/чтения структуры конверта, а не проверки типов. Публичные сигнатуры `Create<T>`, `ValidateEnvelope`, `GetPayload<T>` сохранены без изменений.
+- **Фрейминг и изоляция:** используется существующий `IpcFraming` (4-byte uint32 LE длина + JSON UTF-8, максимум `MaxMessageBytes` = 1 MiB) без его изменений. На канале PIL все 14 типов известны `PilMessageTypes` и неизвестны `IpcMessageTypes`; валидный `PilPing` принимается нашим кодеком и отвергается валидацией UI IPC — проверено на одних и тех же байтах.
+- **Поведение на запись (`Create`) против поведения на чтение (`GetPayload`):** проверки обязательных непустых строк и GUID формата выполняются **на приёме в `GetPayload` после десериализации** (как прямо указано в §3 задания: «явно проверять результат десериализации»), а наличие ключей в JSON — и через `IsRequired` при чтении. Сериализация на отправке (`Create`) сохраняет прежнее поведение и проверяет тип payload и `requestId`. Это отмечено явно как граница текущего объёма.
+
+## 8. Оставшиеся ограничения и открытые вопросы
+
+- **Все замечания текущей задачи устранены и проверены фактически** (все критерии сборки и тестов выполнены, Failed = 0).
+- **`DefaultCommandTimeoutSeconds = 30` остаётся предварительным значением** (повторяем явно по п. 6 и §10 задания): оно взято из примера C.3, сохранено в коде и **не считается окончательно согласованным параметром — требует отдельного подтверждения пользователя**.
+- **Расхождение в тексте замечания про класс владельца `Capabilities`:** в задании упоминался `PilHelloPayload.Capabilities`, тогда как C.3 размещает `Capabilities` в `AdapterRegistrationPayload`. Мы не переносили поле в `PilHelloPayload` (сохранили контракт C.3 и запрет менять состав DTO) и применили ожидаемую неинициализируемую опциональность к `AdapterRegistrationPayload.Capabilities`. Если пользователь фактически хотел добавить отдельное поле `Capabilities` и в `PilHelloPayload` — для этого потребуется отдельное явное изменение спецификации C.3 (сейчас это было бы выходом за контракт и вне «не менять состав DTO без необходимости»). Обычное прочтение замечания — опечатка в имени класса, поведение устранено правильно.
+- **Правило необязательных GUID-полей:** при явно переданном `""` в необязательном GUID-поле (`AdapterId`/`BridgeInstanceId`/`HostSessionId`) сообщение отклоняется (`InvalidPayload`), потому что заданная ссылка должна быть валидной GUID-строкой, а отсутствие выражается `null` или отсутствием ключа. Это явно задокументировано и покрыто тестами. Если нужно считать `""` эквивалентом `null` для необязательных GUID — это отдельное уточнение семантики, сейчас не вводилось (задание §4 требует отклонять пустые значения при GUID-проверке и проверяет формат).
+- **Отложенные решения из плана (не входят в G-1):** точные форматы, размеры полей и параметры handshake — до реализации G-4/G-5 (по `OQ-V1-03`); реальный Pairing отложен (`OQ-V1-04`), реальные записи Adapter создаются/отзываются только через утверждённый Pairing; источник пути к Bridge для штатного (не тестового) запуска отложен (`OQ-V1-07`); `G-4…G-6` по-прежнему **не разрешены** к реализации до проверки G-1…G-3 и отдельного разрешения; `G-7` запрещён до выполнения своих трёх условий и отдельного разрешения.
+- **Внешнее изменение среды SDK:** среда сборки изменилась снаружи во время задачи (Visual Studio Installer перевёл системный SDK с `10.0.401` на `11.0.101`, runtime `net10` — с `10.0.12` на `10.0.16`). Целевой `TargetFramework` проектов (`netstandard2.0` для Contracts, `net10.0` для runner) и граф ссылок не менялись; сборка и все тесты успешно выполнены на актуальном после установщика SDK/рантайме. Если установщик продолжит модифицировать `C:\Program Files\dotnet` после нашего прогона, окружение следующих сборок может потребовать повторной проверки.
+- **Ограничение покрытия рантаймов:** runner выполнялся на .NET (`net10.0`), Contracts скомпилирован под `netstandard2.0`. Отдельный прогон тестов на исполняющей среде .NET Framework 4.8 (`net48`) в рамках этой задачи не запускался (использованные API — `Guid.TryParse`, `DataContractJsonSerializer` с `IsRequired` и базовые коллекции — присутствуют в `netstandard2.0` и доступны в .NET Framework 4.8, но фактический запуск под .NET 4.8 не заявляется как проведённый).
+- **Персистентный реестр операций и реконсиляция `AC-01` и Fail-Closed:** не ослаблены — эта задача вообще не меняет правила операций и хранения (они не входят в Contracts G-1). Требование реализации персистентного учёта и реконсиляции до разрешения первой изменяющей CAD-команды и запрет автоматического повтора остаются в силе.
+
+## 9. Итоговый `git status` и итог `git diff`
+
+- Ветка: `main`, локальный `HEAD = b1a52f9900d0ccde8b834ee573150d95ff7e48f7` (не менялся с начала задачи — новых коммитов нет).
+- `git diff --cached` — пуст (индекс не тронут).
+- Краткий итог `git diff` (после записи отчёта): изменены ровно 4 tracked-файла — 3 разрешённых файла кода/тестов и файл отчёта `Report_G-1 - Contracts и DTO.md` (несколько сотен строк изменений в коде проверок и тестов группы 9, точные строки diff приведены в итоговом сообщении из реального `git diff --stat`).
 
 Вывод `git status --short --untracked-files=all` после записи отчёта:
 
 ```text
-?? "Report_G-1 - Contracts и DTO.md"
-?? integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj
-?? integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs
-?? src/SolidPilot.Contracts/Pil/PilMessageCodec.cs
-?? src/SolidPilot.Contracts/Pil/PilPayloads.cs
-?? src/SolidPilot.Contracts/Pil/PilProtocol.cs
+ M "Report_G-1 - Contracts и DTO.md"
+ M integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs
+ M src/SolidPilot.Contracts/Pil/PilMessageCodec.cs
+ M src/SolidPilot.Contracts/Pil/PilPayloads.cs
 ```
 
-## 9. Известные ограничения и невыполненные критерии
-
-- **Невыполненных критериев G-1 нет.** Все критерии плана G-1 и пункты §5/§7 задания фактически проверены и выполнены.
-- Известные ограничения по объёму самого G-1 (следующие этапы, а не дефекты G-1):
-  - Точные размеры полей, форматы и параметры handshake намеренно **не зашиты** в константы/валидацию G-1 — согласно решению `OQ-V1-03` они определяются **до реализации G-4/G-5**. Поэтому `PilMessageCodec.ValidateEnvelope` проверяет структуру конверта, версию, белый список типов, а `GetPayload` — тип DTO, JSON-объект и десериализацию (но не криптографические длины `nonce`/`proof`).
-  - Таблица направлений `IsDirectionAllowed` реализована как проверенная словарная таблица в `Contracts`, но её применение в живом конвейере сессий (`PilBridgeSession`, `AddInPipeServer`) относится к неразрешённым этапам G-4/G-5. В G-1 нет серверов, сессий и процессов.
-  - Предикат `IsPreAuthServerResponse` добавлен рядом с `IsPreAuthAllowed` для явного разделения серверных ответов `PreAuth` (`PilChallenge`, `PilAuthResult`, `PilError`) из строки C.3 плана без расширения клиентского белого списка `IsPreAuthAllowed` из двух типов. При реализации сессий в будущих G-4/G-5 нужно будет применять их к соответствующей стороне.
-  - Сообщения пинга и статуса имеют отдельные строковые `MessageType` для запроса и ответа (`PilPing` → `PilPingRequestPayload`, `PilPingResponse` → `PilPingResponsePayload`; `PilGetCadStatus` → запрос, `PilGetCadStatusResponse` → ответ), потому что словарь `MessageType` → `Type` однозначен; имя `PilGetCadStatusResponse` прямо указано в списке типов раздела C.3 плана.
-  - Проверка совместимости выполнена сборкой `Contracts` как `netstandard2.0` и исполнением runner на установленном .NET 10 runtime (`net10.0`); отдельный запуск unit-тестов на .NET Framework 4.8 (`net48`) не входил в G-1 и не выполнялся (использованные API — только `netstandard2.0` BCL, присутствующие в .NET 4.8).
-  - Имя файла отчёта отличается от строки в задании заменой символа `:` на ` - ` из-за жёсткого ограничения файловой системы NTFS (подробнее в начале отчёта).
-
-**Остановка после G-1:** выполнение остановлено на подэтапе G-1. Переход к G-2, G-3 или другим этапам **не выполняется** — ожидается проверка пользователя и отдельное решение пользователя.
+**Остановка:** выполнение остановлено после исправлений и обновления отчёта. Переход к G-2, G-3 или следующим этапам, Pairing, подключение к SOLIDWORKS и реальные CAD-операции **не выполняются**. Окончательная приёмка G-1 остаётся за пользователем.

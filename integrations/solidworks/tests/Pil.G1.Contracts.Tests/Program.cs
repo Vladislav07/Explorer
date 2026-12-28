@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using SolidPilot.Contracts.Ipc;
@@ -35,6 +37,7 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("6. DTO serialization round-trips (all 14 DTOs, nullable edge cases, UTF-8 no BOM)", TestAllDtoRoundTrips);
             RunGroup("7. PilMessageCodec independence and negative validation", TestCodecIndependenceAndValidation);
             RunGroup("8. Framing IpcFraming in-memory cases (partial, EOF, oversize, version, payload mismatch)", TestFramingCases);
+            RunGroup("9. Review remarks: required fields, canonical GUIDs, optional Capabilities", TestReviewRemarksGroup);
 
             Console.WriteLine("=====================================================");
             Console.WriteLine(string.Format("SUMMARY: Passed = {0}, Failed = {1}, Total = {2}", _passedCount, _failedCount, _passedCount + _failedCount));
@@ -531,13 +534,13 @@ namespace Pil.G1.Contracts.Tests
 
             RunRoundTripTest("PilPingRequestPayload rich text", PilMessageTypes.PilPing,
                 new PilPingRequestPayload { Message = RichText, SenderTimestampUtc = ts });
-            RunRoundTripTest("PilPingRequestPayload empty string and null optional", PilMessageTypes.PilPing,
-                new PilPingRequestPayload { Message = "" });
+            RunRoundTripTest("PilPingRequestPayload minimal with null optional", PilMessageTypes.PilPing,
+                new PilPingRequestPayload { Message = "non-empty-ping" });
 
             RunRoundTripTest("PilPingResponsePayload Bridge role", PilMessageTypes.PilPingResponse,
                 new PilPingResponsePayload { Echo = RichText, ResponderRole = "Bridge", RespondedUtc = ts, SenderTimestampUtc = ts });
             RunRoundTripTest("PilPingResponsePayload AddIn role", PilMessageTypes.PilPingResponse,
-                new PilPingResponsePayload { Echo = "", ResponderRole = "AddIn", RespondedUtc = ts });
+                new PilPingResponsePayload { Echo = "echo-ok", ResponderRole = "AddIn", RespondedUtc = ts });
 
             RunRoundTripTest("PilGetCadStatusRequestPayload IncludeActiveDocument=true", PilMessageTypes.PilGetCadStatus,
                 new PilGetCadStatusRequestPayload { OperationId = g1, IncludeActiveDocument = true });
@@ -895,6 +898,430 @@ namespace Pil.G1.Contracts.Tests
                     AssertThrowsCode(PilErrorCodes.InvalidPayload, () => PilMessageCodec.GetPayload<PilGetCadStatusRequestPayload>(dec2), "Framed invalid field type throws InvalidPayload");
                 }
             });
+        }
+
+        private static readonly Dictionary<Type, string[]> ExpectedRequiredFields = new Dictionary<Type, string[]>
+        {
+            { typeof(PilHelloPayload), new[] { "AdapterKind", "AdapterInstanceId", "ClientNonce" } },
+            { typeof(PilChallengePayload), new[] { "AdapterInstanceId", "ServerNonce" } },
+            { typeof(PilAuthResponsePayload), new[] { "AdapterInstanceId", "ClientProof" } },
+            { typeof(PilAuthResultPayload), new[] { "Success", "AdapterInstanceId", "State" } },
+            { typeof(AdapterRegistrationPayload), new[] { "AdapterId", "AdapterInstanceId", "AdapterKind", "ContractVersion", "BridgeInstanceId" } },
+            { typeof(AdapterRegistrationResultPayload), new[] { "Accepted", "AdapterId", "AdapterInstanceId", "State" } },
+            { typeof(AdapterConnectionStatePayload), new[] { "AdapterId", "AdapterInstanceId", "HostLinkState", "AddInLinkState", "OverallState", "TimestampUtc" } },
+            { typeof(PilPingRequestPayload), new[] { "Message" } },
+            { typeof(PilPingResponsePayload), new[] { "Echo", "ResponderRole", "RespondedUtc" } },
+            { typeof(PilGetCadStatusRequestPayload), new[] { "OperationId", "IncludeActiveDocument" } },
+            { typeof(PilGetCadStatusResponsePayload), new[] { "OperationId", "Status", "ModelStateUnknown", "CompletedUtc" } },
+            { typeof(PilCancelOperationPayload), new[] { "OperationId" } },
+            { typeof(PilLinkEventPayload), new[] { "EventKind", "WhichLink", "TimestampUtc" } },
+            { typeof(PilErrorPayload), new[] { "ErrorCode", "Message" } }
+        };
+
+        private static string NewLowerGuid()
+        {
+            return Guid.NewGuid().ToString("D");
+        }
+
+        private static object BuildSample(Type t, bool boolsValue, int intValue, bool populateOptional)
+        {
+            string g1 = NewLowerGuid();
+            string g2 = NewLowerGuid();
+            string g3 = NewLowerGuid();
+            string ts = "2026-12-28T12:34:56.7890000Z";
+
+            object dto;
+            if (t == typeof(PilHelloPayload))
+                dto = new PilHelloPayload { AdapterKind = "solidworks", AdapterInstanceId = g1, ClientNonce = "bm9uY2UtdmFsdWU=" };
+            else if (t == typeof(PilChallengePayload))
+                dto = new PilChallengePayload { AdapterInstanceId = g1, ServerNonce = "c2VydmVyLW5vbmNl" };
+            else if (t == typeof(PilAuthResponsePayload))
+                dto = new PilAuthResponsePayload { AdapterInstanceId = g1, ClientProof = "client-proof-value" };
+            else if (t == typeof(PilAuthResultPayload))
+                dto = new PilAuthResultPayload { Success = boolsValue, AdapterInstanceId = g1, State = PilConnectionStates.Authenticated };
+            else if (t == typeof(AdapterRegistrationPayload))
+                dto = new AdapterRegistrationPayload { AdapterId = g1, AdapterInstanceId = g2, AdapterKind = "solidworks", ContractVersion = intValue, BridgeInstanceId = g3 };
+            else if (t == typeof(AdapterRegistrationResultPayload))
+                dto = new AdapterRegistrationResultPayload { Accepted = boolsValue, AdapterId = g1, AdapterInstanceId = g2, State = PilConnectionStates.Ready };
+            else if (t == typeof(AdapterConnectionStatePayload))
+                dto = new AdapterConnectionStatePayload { AdapterId = g1, AdapterInstanceId = g2, HostLinkState = PilConnectionStates.Ready, AddInLinkState = PilConnectionStates.Ready, OverallState = PilConnectionStates.Ready, TimestampUtc = ts };
+            else if (t == typeof(PilPingRequestPayload))
+                dto = new PilPingRequestPayload { Message = "ping-required-message" };
+            else if (t == typeof(PilPingResponsePayload))
+                dto = new PilPingResponsePayload { Echo = "ping-echo-required", ResponderRole = "Bridge", RespondedUtc = ts };
+            else if (t == typeof(PilGetCadStatusRequestPayload))
+                dto = new PilGetCadStatusRequestPayload { OperationId = g1, IncludeActiveDocument = boolsValue };
+            else if (t == typeof(PilGetCadStatusResponsePayload))
+                dto = new PilGetCadStatusResponsePayload { OperationId = g1, Status = PilOperationStatuses.Completed, ModelStateUnknown = boolsValue, CompletedUtc = ts };
+            else if (t == typeof(PilCancelOperationPayload))
+                dto = new PilCancelOperationPayload { OperationId = g1 };
+            else if (t == typeof(PilLinkEventPayload))
+                dto = new PilLinkEventPayload { EventKind = "LinkLost", WhichLink = "HostBridge", TimestampUtc = ts };
+            else if (t == typeof(PilErrorPayload))
+                dto = new PilErrorPayload { ErrorCode = PilErrorCodes.InvalidPayload, Message = "safe error message text" };
+            else
+                throw new InvalidOperationException("Unknown sample DTO type " + t);
+
+            if (populateOptional)
+            {
+                PopulateOptionalProperties(dto, t);
+            }
+
+            return dto;
+        }
+
+        private static void PopulateOptionalProperties(object dto, Type t)
+        {
+            string og1 = NewLowerGuid();
+            string og2 = NewLowerGuid();
+            string ts = "2026-12-28T13:00:00.0000000Z";
+
+            if (dto is PilHelloPayload h)
+            {
+                h.AdapterId = og1;
+                h.BridgeInstanceId = og2;
+                h.ClientVersion = RichText;
+            }
+            else if (dto is PilChallengePayload c) c.ServerProof = RichText;
+            else if (dto is PilAuthResponsePayload ar) ar.PairingGrant = RichText;
+            else if (dto is PilAuthResultPayload rs) { rs.AdapterId = og1; rs.ErrorCode = PilErrorCodes.AuthFailed; rs.Message = RichText; }
+            else if (dto is AdapterRegistrationPayload reg)
+            {
+                reg.Capabilities = new List<string> { "Diagnostic.Ping", "Diagnostic.GetCadStatus", RichText };
+                reg.PackageVersion = RichText;
+                reg.CadRevision = "27.5.1.0";
+            }
+            else if (dto is AdapterRegistrationResultPayload rr) { rr.HostSessionId = og1; rr.ErrorCode = PilErrorCodes.PermissionDenied; rr.Message = RichText; }
+            else if (dto is AdapterConnectionStatePayload cs) { cs.BridgeInstanceId = og1; cs.SwRevision = RichText; cs.ErrorCode = RichText; }
+            else if (dto is PilPingRequestPayload pr) pr.SenderTimestampUtc = ts;
+            else if (dto is PilPingResponsePayload ps) ps.SenderTimestampUtc = ts;
+            else if (dto is PilGetCadStatusResponsePayload sr)
+            {
+                sr.ErrorCode = PilErrorCodes.StateMismatch;
+                sr.ErrorMessage = RichText;
+                sr.SwRevision = RichText;
+                sr.SwProcessId = 12345;
+                sr.StartupCompleted = true;
+                sr.ActiveDocumentTitle = RichText;
+                sr.ActiveDocumentKind = "part";
+                sr.ActiveDocumentSaveFlag = true;
+                sr.CommandInProgress = true;
+                sr.StartedUtc = ts;
+            }
+            else if (dto is PilCancelOperationPayload co) co.Reason = RichText;
+            else if (dto is PilLinkEventPayload le) le.Reason = RichText;
+        }
+
+        private static string SerializeDtoJson(object dto)
+        {
+            using (var ms = new MemoryStream())
+            {
+                var ser = new DataContractJsonSerializer(dto.GetType());
+                ser.WriteObject(ms, dto);
+                return new UTF8Encoding(false, true).GetString(ms.ToArray());
+            }
+        }
+
+        private static IpcEnvelope RawEnvelope(string messageType, string payloadJson)
+        {
+            return new IpcEnvelope
+            {
+                ProtocolVersion = PilProtocol.ProtocolVersion,
+                MessageId = Guid.NewGuid().ToString("N"),
+                MessageType = messageType,
+                RequestId = Guid.NewGuid().ToString("N"),
+                Payload = payloadJson
+            };
+        }
+
+        private static string MessageTypeForDto(Type t)
+        {
+            foreach (string mt in PilMessageTypes.GetAll())
+            {
+                if (PilMessageCodec.GetPayloadType(mt) == t) return mt;
+            }
+            throw new InvalidOperationException("No MessageType for DTO " + t);
+        }
+
+        private static object GetPayloadByType(string messageType, IpcEnvelope env)
+        {
+            if (messageType == PilMessageTypes.PilHello) return PilMessageCodec.GetPayload<PilHelloPayload>(env);
+            if (messageType == PilMessageTypes.PilChallenge) return PilMessageCodec.GetPayload<PilChallengePayload>(env);
+            if (messageType == PilMessageTypes.PilAuthResponse) return PilMessageCodec.GetPayload<PilAuthResponsePayload>(env);
+            if (messageType == PilMessageTypes.PilAuthResult) return PilMessageCodec.GetPayload<PilAuthResultPayload>(env);
+            if (messageType == PilMessageTypes.AdapterRegistration) return PilMessageCodec.GetPayload<AdapterRegistrationPayload>(env);
+            if (messageType == PilMessageTypes.AdapterRegistrationResult) return PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(env);
+            if (messageType == PilMessageTypes.AdapterConnectionState) return PilMessageCodec.GetPayload<AdapterConnectionStatePayload>(env);
+            if (messageType == PilMessageTypes.PilPing) return PilMessageCodec.GetPayload<PilPingRequestPayload>(env);
+            if (messageType == PilMessageTypes.PilPingResponse) return PilMessageCodec.GetPayload<PilPingResponsePayload>(env);
+            if (messageType == PilMessageTypes.PilGetCadStatus) return PilMessageCodec.GetPayload<PilGetCadStatusRequestPayload>(env);
+            if (messageType == PilMessageTypes.PilGetCadStatusResponse) return PilMessageCodec.GetPayload<PilGetCadStatusResponsePayload>(env);
+            if (messageType == PilMessageTypes.PilCancelOperation) return PilMessageCodec.GetPayload<PilCancelOperationPayload>(env);
+            if (messageType == PilMessageTypes.PilLinkEvent) return PilMessageCodec.GetPayload<PilLinkEventPayload>(env);
+            if (messageType == PilMessageTypes.PilError) return PilMessageCodec.GetPayload<PilErrorPayload>(env);
+            throw new InvalidOperationException("Unexpected message type " + messageType);
+        }
+
+        private static string MutateJsonField(object sample, string fieldName, Func<JsonObject, string> mutation)
+        {
+            var obj = JsonNode.Parse(SerializeDtoJson(sample)).AsObject();
+            string result = mutation(obj);
+            if (result != null) return result;
+            return obj.ToJsonString();
+        }
+
+        private static void AssertRejectedInvalidPayload(string messageType, string payloadJson, string label)
+        {
+            IpcEnvelope env = RawEnvelope(messageType, payloadJson);
+            AssertThrowsCode(PilErrorCodes.InvalidPayload, () => GetPayloadByType(messageType, env), label);
+        }
+
+        private static void TestReviewRemarksGroup()
+        {
+            RunTest("DataMember IsRequired and EmitDefaultValue match C.3 required vs optional split for all 14 DTOs", () =>
+            {
+                Check(ExpectedRequiredFields.Count == 14, "Expected required map has 14 entries");
+                foreach (var kv in ExpectedRequiredFields)
+                {
+                    Type t = kv.Key;
+                    string[] expectedReq = kv.Value;
+                    var actualReq = new HashSet<string>();
+                    foreach (PropertyInfo p in t.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                    {
+                        var dm = (DataMemberAttribute)p.GetCustomAttribute(typeof(DataMemberAttribute));
+                        Check(dm != null, t.Name + "." + p.Name + " has DataMember");
+                        if (dm == null) continue;
+                        if (dm.IsRequired)
+                        {
+                            actualReq.Add(p.Name);
+                            Check(dm.EmitDefaultValue, t.Name + "." + p.Name + " required field must keep EmitDefaultValue=true so false/0 serialize");
+                        }
+                        else
+                        {
+                            Check(!dm.EmitDefaultValue, t.Name + "." + p.Name + " optional field must have EmitDefaultValue=false");
+                        }
+                    }
+                    Check(actualReq.Count == expectedReq.Length && new HashSet<string>(expectedReq).SetEquals(actualReq),
+                        t.Name + " required fields match C.3 expected list (actual: " + string.Join(",", actualReq) + ")");
+                }
+            });
+
+            RunTest("PilHelloPayload has NO Capabilities property (C.3 ownership preserved)", () =>
+            {
+                Check(typeof(PilHelloPayload).GetProperty("Capabilities") == null, "PilHelloPayload must not contain Capabilities per C.3");
+                Check(typeof(AdapterRegistrationPayload).GetProperty("Capabilities") != null, "Capabilities lives on AdapterRegistrationPayload per C.3");
+            });
+
+            RunTest("Removing EVERY required field from JSON rejected (including bool=false and int=0)", () =>
+            {
+                int cases = 0;
+                foreach (var kv in ExpectedRequiredFields)
+                {
+                    Type t = kv.Key;
+                    string mt = MessageTypeForDto(t);
+                    object sampleFalse = BuildSample(t, false, 0, false);
+                    object sampleTrue = BuildSample(t, true, 7, false);
+                    foreach (string field in kv.Value)
+                    {
+                        string jsonFalse = MutateJsonField(sampleFalse, field, obj => { obj.Remove(field); return null; });
+                        var parsedFalse = JsonNode.Parse(jsonFalse).AsObject();
+                        Check(!parsedFalse.ContainsKey(field), "JSON key actually removed for negative test " + t.Name + "." + field);
+                        AssertRejectedInvalidPayload(mt, jsonFalse, "Missing required field (false/0 sample) " + t.Name + "." + field);
+
+                        string jsonTrue = MutateJsonField(sampleTrue, field, obj => { obj.Remove(field); return null; });
+                        AssertRejectedInvalidPayload(mt, jsonTrue, "Missing required field (true sample) " + t.Name + "." + field);
+                        cases += 2;
+                    }
+                }
+                Check(cases == 82, "Expected 82 missing-field cases executed, got " + cases);
+            });
+
+            RunTest("Explicit false and 0 values for required non-string fields are accepted when present", () =>
+            {
+                Check(RoundTrip(PilMessageTypes.PilAuthResult, new PilAuthResultPayload { Success = false, AdapterInstanceId = NewLowerGuid(), State = "Rejected" }).Success == false, "Success=false present accepted");
+                Check(RoundTrip(PilMessageTypes.AdapterRegistrationResult, new AdapterRegistrationResultPayload { Accepted = false, AdapterId = NewLowerGuid(), AdapterInstanceId = NewLowerGuid(), State = PilConnectionStates.Disconnected }).Accepted == false, "Accepted=false present accepted");
+                Check(RoundTrip(PilMessageTypes.PilGetCadStatus, new PilGetCadStatusRequestPayload { OperationId = NewLowerGuid(), IncludeActiveDocument = false }).IncludeActiveDocument == false, "IncludeActiveDocument=false present accepted");
+                Check(RoundTrip(PilMessageTypes.AdapterRegistration, new AdapterRegistrationPayload { AdapterId = NewLowerGuid(), AdapterInstanceId = NewLowerGuid(), AdapterKind = "solidworks", ContractVersion = 0, BridgeInstanceId = NewLowerGuid() }).ContractVersion == 0, "ContractVersion=0 present accepted");
+            });
+
+            RunTest("Required string fields set to null, empty or whitespace are rejected", () =>
+            {
+                int cases = 0;
+                foreach (var kv in ExpectedRequiredFields)
+                {
+                    Type t = kv.Key;
+                    string mt = MessageTypeForDto(t);
+                    object sample = BuildSample(t, true, 1, false);
+                    foreach (string field in kv.Value)
+                    {
+                        PropertyInfo p = t.GetProperty(field);
+                        if (p.PropertyType != typeof(string)) continue;
+
+                        string jsonNull = MutateJsonField(sample, field, obj => { obj[field] = null; return null; });
+                        var parsedNull = JsonNode.Parse(jsonNull).AsObject();
+                        Check(parsedNull.ContainsKey(field) && parsedNull[field] == null, "JSON contains field with explicit null " + t.Name + "." + field);
+                        AssertRejectedInvalidPayload(mt, jsonNull, "Required string null rejected: " + t.Name + "." + field);
+
+                        string jsonEmpty = MutateJsonField(sample, field, obj => { obj[field] = ""; return null; });
+                        AssertRejectedInvalidPayload(mt, jsonEmpty, "Required string empty rejected: " + t.Name + "." + field);
+
+                        string jsonWs = MutateJsonField(sample, field, obj => { obj[field] = "   "; return null; });
+                        AssertRejectedInvalidPayload(mt, jsonWs, "Required string whitespace rejected: " + t.Name + "." + field);
+                        cases += 3;
+                    }
+                }
+                Check(cases == 108, "Expected 108 null/empty/whitespace cases, got " + cases);
+            });
+
+            RunTest("GUID fields reject non-GUID, uppercase, N/B/P formats and padded strings; accept canonical lowercase", () =>
+            {
+                string canonical = NewLowerGuid();
+                Check(canonical == Guid.Parse(canonical).ToString("D") && canonical.ToLowerInvariant() == canonical, "Generated test GUID is canonical lowercase");
+                string upper = canonical.ToUpperInvariant();
+                string formatN = Guid.Parse(canonical).ToString("N");
+                string formatB = Guid.Parse(canonical).ToString("B");
+                string formatP = Guid.Parse(canonical).ToString("P");
+
+                string[] invalidGuidValues =
+                {
+                    "not-a-guid", "12345678", "00000000-0000-0000-0000-00000000000", "g0000000-0000-0000-0000-000000000000",
+                    upper, formatN, formatB, formatP, " " + canonical, canonical + " ", "", "   ", null
+                };
+
+                int cases = 0;
+                foreach (string bad in invalidGuidValues)
+                {
+                    string badVal = bad;
+                    // Test required OperationId in PilGetCadStatusRequestPayload
+                    object sampleOp = BuildSample(typeof(PilGetCadStatusRequestPayload), true, 1, false);
+                    string jsonOp = MutateJsonField(sampleOp, "OperationId", obj => { obj["OperationId"] = badVal; return null; });
+                    AssertRejectedInvalidPayload(PilMessageTypes.PilGetCadStatus, jsonOp, "OperationId bad format rejected: '" + (badVal ?? "<null>") + "'");
+
+                    // Test required AdapterInstanceId in PilHelloPayload
+                    object sampleH = BuildSample(typeof(PilHelloPayload), true, 1, false);
+                    string jsonH = MutateJsonField(sampleH, "AdapterInstanceId", obj => { obj["AdapterInstanceId"] = badVal; return null; });
+                    AssertRejectedInvalidPayload(PilMessageTypes.PilHello, jsonH, "AdapterInstanceId bad format rejected: '" + (badVal ?? "<null>") + "'");
+                    cases += 2;
+                }
+                Check(cases == invalidGuidValues.Length * 2 && cases == 26, "Expected 26 invalid GUID cases, got " + cases);
+
+                // Positive: canonical lowercase GUID accepted directly by GetPayload
+                var okJson = MutateJsonField(BuildSample(typeof(PilGetCadStatusRequestPayload), true, 1, false), "OperationId", obj => { obj["OperationId"] = canonical; return null; });
+                var okRes = PilMessageCodec.GetPayload<PilGetCadStatusRequestPayload>(RawEnvelope(PilMessageTypes.PilGetCadStatus, okJson));
+                Check(okRes.OperationId == canonical, "Canonical lowercase GUID accepted");
+            });
+
+            RunTest("Optional GUID fields: null allowed, canonical lowercase allowed, non-canonical when present rejected", () =>
+            {
+                CheckOptionalGuid(typeof(PilHelloPayload), "AdapterId");
+                CheckOptionalGuid(typeof(PilHelloPayload), "BridgeInstanceId");
+                CheckOptionalGuid(typeof(PilAuthResultPayload), "AdapterId");
+                CheckOptionalGuid(typeof(AdapterRegistrationResultPayload), "HostSessionId");
+                CheckOptionalGuid(typeof(AdapterConnectionStatePayload), "BridgeInstanceId");
+            });
+
+            RunTest("Non-GUID strings are NOT subjected to GUID validation", () =>
+            {
+                var h = RoundTrip(PilMessageTypes.PilHello, new PilHelloPayload { AdapterKind = RichText, AdapterInstanceId = NewLowerGuid(), ClientNonce = RichText, ClientVersion = RichText });
+                Check(h.AdapterKind == RichText && h.ClientNonce == RichText && h.ClientVersion == RichText, "Non-GUID fields preserve arbitrary strings");
+
+                var cs = RoundTrip(PilMessageTypes.AdapterConnectionState, new AdapterConnectionStatePayload { AdapterId = NewLowerGuid(), AdapterInstanceId = NewLowerGuid(), HostLinkState = RichText, AddInLinkState = "link", OverallState = "state", TimestampUtc = RichText, SwRevision = RichText });
+                Check(cs.TimestampUtc == RichText && cs.HostLinkState == RichText && cs.SwRevision == RichText, "Timestamp/state/revision strings not GUID-checked");
+            });
+
+            RunTest("Capabilities optional: no default list, null omitted in JSON and stays null on receive; populated list round-trips", () =>
+            {
+                var fresh = new AdapterRegistrationPayload();
+                Check(fresh.Capabilities == null, "New AdapterRegistrationPayload.Capabilities defaults to null (no empty-list initializer)");
+
+                string mt = PilMessageTypes.AdapterRegistration;
+                var env = PilMessageCodec.Create(mt, NewLowerGuid(), new AdapterRegistrationPayload
+                {
+                    AdapterId = NewLowerGuid(), AdapterInstanceId = NewLowerGuid(), AdapterKind = "solidworks", ContractVersion = 1, BridgeInstanceId = NewLowerGuid(), Capabilities = null
+                });
+                Check(!env.Payload.Contains("\"Capabilities\""), "Null Capabilities omitted from serialized JSON: " + env.Payload);
+                var decodedOmitted = RoundTrip(mt, new AdapterRegistrationPayload
+                {
+                    AdapterId = NewLowerGuid(), AdapterInstanceId = NewLowerGuid(), AdapterKind = "solidworks", ContractVersion = 1, BridgeInstanceId = NewLowerGuid(), Capabilities = null
+                });
+                Check(decodedOmitted.Capabilities == null, "Omitted Capabilities stays null after deserialization (not auto-created empty list)");
+
+                // Explicit JSON null for Capabilities
+                object sample = BuildSample(typeof(AdapterRegistrationPayload), true, 1, false);
+                string jsonNullCap = MutateJsonField(sample, "Capabilities", obj => { obj["Capabilities"] = null; return null; });
+                var withNullCap = PilMessageCodec.GetPayload<AdapterRegistrationPayload>(RawEnvelope(mt, jsonNullCap));
+                Check(withNullCap.Capabilities == null, "Explicit null Capabilities deserializes to null");
+
+                // Populated Capabilities list round-trips exact values
+                var fullCaps = RoundTrip(mt, new AdapterRegistrationPayload
+                {
+                    AdapterId = NewLowerGuid(), AdapterInstanceId = NewLowerGuid(), AdapterKind = "solidworks", ContractVersion = 2, BridgeInstanceId = NewLowerGuid(),
+                    Capabilities = new List<string> { "Diagnostic.Ping", "Diagnostic.GetCadStatus" }
+                });
+                Check(fullCaps.Capabilities != null && fullCaps.Capabilities.Count == 2 && fullCaps.Capabilities[0] == "Diagnostic.Ping" && fullCaps.Capabilities[1] == "Diagnostic.GetCadStatus", "Populated Capabilities round-trips values");
+
+                // Explicit empty JSON array [] deserializes as non-null empty list
+                string jsonEmptyArr = MutateJsonField(sample, "Capabilities", obj => { obj["Capabilities"] = new JsonArray(); return null; });
+                var withEmptyArr = PilMessageCodec.GetPayload<AdapterRegistrationPayload>(RawEnvelope(mt, jsonEmptyArr));
+                Check(withEmptyArr.Capabilities != null && withEmptyArr.Capabilities.Count == 0, "Explicit [] Capabilities deserializes as empty list");
+            });
+
+            RunTest("All 14 DTOs accept both required-only (optional omitted) and full optional populated messages", () =>
+            {
+                foreach (var kv in ExpectedRequiredFields)
+                {
+                    Type t = kv.Key;
+                    string mt = MessageTypeForDto(t);
+                    string label = t.Name;
+
+                    object reqOnly = BuildSample(t, false, 0, false);
+                    object full = BuildSample(t, true, 3, true);
+
+                    RunTest(label + " required-only round-trip via PilMessageCodec", () =>
+                    {
+                        // Use reflection-free round-trip via JSON bytes and GetPayloadByType to exercise receive path directly
+                        byte[] envBytes = PilMessageCodec.Encode(RawEnvelope(mt, SerializeDtoJson(reqOnly)));
+                        var env = PilMessageCodec.DecodeEnvelope(envBytes);
+                        object received = GetPayloadByType(mt, env);
+                        CompareDtoFields(reqOnly, received, label + " required-only");
+                    });
+
+                    RunTest(label + " optional-populated round-trip via PilMessageCodec", () =>
+                    {
+                        // Build typed envelope via helper to also exercise Create path where possible: use SerializeDtoJson in envelope and verify fields
+                        byte[] envBytes = PilMessageCodec.Encode(RawEnvelope(mt, SerializeDtoJson(full)));
+                        var env = PilMessageCodec.DecodeEnvelope(envBytes);
+                        object received = GetPayloadByType(mt, env);
+                        CompareDtoFields(full, received, label + " optional-populated");
+                    });
+                }
+            });
+        }
+
+        private static void CheckOptionalGuid(Type t, string propName)
+        {
+            string mt = MessageTypeForDto(t);
+            object sample = BuildSample(t, true, 1, false);
+
+            // 1. Omitted (null) allowed
+            string jsonNull = MutateJsonField(sample, propName, obj => { obj[propName] = null; return null; });
+            var nullRes = GetPayloadByType(mt, RawEnvelope(mt, jsonNull));
+            Check(nullRes != null, t.Name + "." + propName + " null optional GUID accepted");
+
+            // 2. Canonical lowercase allowed
+            string goodGuid = NewLowerGuid();
+            string jsonGood = MutateJsonField(sample, propName, obj => { obj[propName] = goodGuid; return null; });
+            var goodRes = GetPayloadByType(mt, RawEnvelope(mt, jsonGood));
+            PropertyInfo pi = t.GetProperty(propName);
+            Check((string)pi.GetValue(goodRes, null) == goodGuid, t.Name + "." + propName + " canonical lowercase GUID accepted");
+
+            // 3. Non-canonical / empty / non-GUID values when present rejected
+            foreach (string bad in new[] { "", "   ", "not-guid", goodGuid.ToUpperInvariant(), Guid.Parse(goodGuid).ToString("N") })
+            {
+                string b = bad;
+                string jsonBad = MutateJsonField(sample, propName, obj => { obj[propName] = b; return null; });
+                AssertRejectedInvalidPayload(mt, jsonBad, t.Name + "." + propName + " optional present non-canonical rejected: '" + b + "'");
+            }
         }
 
         private sealed class ChunkedReadStream : Stream
