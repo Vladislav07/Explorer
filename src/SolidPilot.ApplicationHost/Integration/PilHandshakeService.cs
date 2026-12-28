@@ -12,9 +12,12 @@ using SolidPilot.Contracts.Pil;
 namespace SolidPilot.ApplicationHost.Integration
 {
     /// <summary>
-    /// Pure cryptographic helpers per approved OQ-V1-03 parameters:
-    /// HMAC-SHA256 (32 bytes, Base64URL no padding), 32-byte CSPRNG secret/nonce, Base64URL without padding,
-    /// HKDF-SHA256 session key derivation, domain/purpose binding on message type and protocol version.
+    /// Pure cryptographic helpers per approved OQ-V1-03 and G-4 E2E correction (§3):
+    /// - Shared Adapter secret is the HKDF-Extract IKM (input keying material) — NEVER replaced by public nonces.
+    /// - Nonces form the HKDF salt/context (SHA-256 over ClientNonce||ServerNonce).
+    /// - HKDF-Expand produces TWO independent 32-byte directional keys with distinct domain/info labels.
+    /// - HMAC-SHA256 proofs are 32 bytes Base64URL without padding, bound to roles, purpose, message type,
+    ///   protocol version, identifiers, both nonces and handshake context; compared in constant time.
     /// </summary>
     public static class PilCryptoPrimitives
     {
@@ -22,8 +25,11 @@ namespace SolidPilot.ApplicationHost.Integration
         public const int HmacBytes = 32;
         public const int SessionKeyBytes = 32;
 
-        private const string HmacDomain = "SolidPilot.PIL.Handshake.HMAC.v1";
-        private const string HkdfInfo = "SolidPilot.PIL.SessionKey.v1";
+        private const string HmacDomain = "SolidPilot.PIL.E2E.Handshake.HMAC.v1";
+        private const string HkdfKeyDomain = "SolidPilot.PIL.E2E.DirectionalKey.v1";
+
+        public const string AddInRole = "AddIn";
+        public const string HostRole = "Host";
 
         public static string EncodeBase64Url(byte[] data)
         {
@@ -67,67 +73,76 @@ namespace SolidPilot.ApplicationHost.Integration
             return bytes;
         }
 
-        public static byte[] ComputeClientProof(
-            byte[] secret, string adapterId, string adapterInstanceId, string bridgeInstanceId,
-            string clientNonceB64, string serverNonceB64)
-        {
-            return ComputeProof(secret, "ClientProof", PilMessageTypes.PilAuthResponse,
-                adapterId, adapterInstanceId, bridgeInstanceId, clientNonceB64, serverNonceB64);
-        }
-
-        public static byte[] ComputeServerProof(
-            byte[] secret, string adapterId, string adapterInstanceId, string bridgeInstanceId,
-            string clientNonceB64, string serverNonceB64)
-        {
-            return ComputeProof(secret, "ServerProof", PilMessageTypes.PilChallenge,
-                adapterId, adapterInstanceId, bridgeInstanceId, clientNonceB64, serverNonceB64);
-        }
-
         public static string ComputeClientProofBase64Url(
-            byte[] secret, string adapterId, string adapterInstanceId, string bridgeInstanceId,
-            string clientNonceB64, string serverNonceB64)
+            byte[] sharedSecret,
+            string adapterId,
+            string adapterInstanceId,
+            string bridgeInstanceId,
+            string clientNonceB64,
+            string serverNonceB64,
+            string handshakeContextId)
         {
-            return EncodeBase64Url(ComputeClientProof(secret, adapterId, adapterInstanceId, bridgeInstanceId, clientNonceB64, serverNonceB64));
+            byte[] raw = ComputeProof(
+                sharedSecret, "ClientProof", AddInRole, PilMessageTypes.PilAuthResponse, handshakeContextId,
+                adapterId, adapterInstanceId, bridgeInstanceId, clientNonceB64, serverNonceB64);
+            return EncodeBase64Url(raw);
         }
 
         public static string ComputeServerProofBase64Url(
-            byte[] secret, string adapterId, string adapterInstanceId, string bridgeInstanceId,
-            string clientNonceB64, string serverNonceB64)
+            byte[] sharedSecret,
+            string adapterId,
+            string adapterInstanceId,
+            string bridgeInstanceId,
+            string clientNonceB64,
+            string serverNonceB64,
+            string handshakeContextId)
         {
-            return EncodeBase64Url(ComputeServerProof(secret, adapterId, adapterInstanceId, bridgeInstanceId, clientNonceB64, serverNonceB64));
+            byte[] raw = ComputeProof(
+                sharedSecret, "ServerProof", HostRole, PilMessageTypes.PilChallenge, handshakeContextId,
+                adapterId, adapterInstanceId, bridgeInstanceId, clientNonceB64, serverNonceB64);
+            return EncodeBase64Url(raw);
         }
 
         private static byte[] ComputeProof(
-            byte[] secret, string purposeLabel, string messageType,
-            string adapterId, string adapterInstanceId, string bridgeInstanceId,
-            string clientNonceB64, string serverNonceB64)
+            byte[] sharedSecret,
+            string purposeLabel,
+            string roleLabel,
+            string messageType,
+            string handshakeContextId,
+            string adapterId,
+            string adapterInstanceId,
+            string bridgeInstanceId,
+            string clientNonceB64,
+            string serverNonceB64)
         {
-            if (secret == null || secret.Length != NonceBytes)
-                throw new ArgumentException("Shared secret must be exactly 32 bytes.", nameof(secret));
+            if (sharedSecret == null || sharedSecret.Length != NonceBytes)
+                throw new ArgumentException("Shared secret must be exactly 32 bytes.", nameof(sharedSecret));
+            if (string.IsNullOrWhiteSpace(handshakeContextId))
+                throw new ArgumentException("Handshake context ID must be non-empty.", nameof(handshakeContextId));
 
             byte[] clientNonce = DecodeNonce32(clientNonceB64);
             byte[] serverNonce = DecodeNonce32(serverNonceB64);
 
-            byte[] input;
             using (var ms = new MemoryStream())
             using (var bw = new BinaryWriter(ms, new UTF8Encoding(false)))
             {
                 WriteStringField(bw, HmacDomain);
-                WriteStringField(bw, purposeLabel);
-                WriteStringField(bw, messageType);
-                bw.Write(PilProtocol.ProtocolVersion); // 4-byte little-endian int32
+                WriteStringField(bw, roleLabel);       // participant role: Host vs AddIn
+                WriteStringField(bw, purposeLabel);    // ServerProof vs ClientProof
+                WriteStringField(bw, messageType);     // PilChallenge vs PilAuthResponse
+                bw.Write(PilProtocol.ProtocolVersion); // int32 little-endian
+                WriteStringField(bw, handshakeContextId); // session-specific handshake context ID
                 WriteStringField(bw, adapterId);
                 WriteStringField(bw, adapterInstanceId);
                 WriteStringField(bw, bridgeInstanceId ?? string.Empty);
-                bw.Write(clientNonce); // fixed 32 bytes verified above
-                bw.Write(serverNonce); // fixed 32 bytes verified above
+                bw.Write(clientNonce); // raw 32 bytes
+                bw.Write(serverNonce); // raw 32 bytes
                 bw.Flush();
-                input = ms.ToArray();
-            }
 
-            using (var hmac = new HMACSHA256(secret))
-            {
-                return hmac.ComputeHash(input);
+                using (var hmac = new HMACSHA256(sharedSecret))
+                {
+                    return hmac.ComputeHash(ms.ToArray());
+                }
             }
         }
 
@@ -139,38 +154,78 @@ namespace SolidPilot.ApplicationHost.Integration
         }
 
         /// <summary>
-        /// RFC 5869 HKDF-SHA256 Extract+Expand for 32-byte session key. Salt is ServerNonce (32 bytes),
-        /// info binds domain and protocol version. Used only with test secrets at G-4.
+        /// Correct HKDF-SHA256 per RFC 5869 and §3.1 of G-4 correction:
+        /// - IKM (input keying material) IS the 32-byte shared Adapter secret. Nonces NEVER replace it.
+        /// - HKDF-Extract: salt = SHA256(ClientNonce || ServerNonce), PRK = HMAC-SHA256(key = salt, data = sharedSecret).
+        /// - HKDF-Expand: separate info per direction (K_HostToAddIn vs K_AddInToHost) plus protocol version and participant IDs.
+        /// Two independent 32-byte directional keys are returned (send/receive on opposite sides use swapped pairs).
         /// </summary>
-        public static byte[] DeriveSessionKey(byte[] sharedSecret, byte[] clientNonce32, byte[] serverNonce32)
+        public static void DeriveDirectionalSessionKeys(
+            byte[] sharedSecret,
+            byte[] clientNonce32,
+            byte[] serverNonce32,
+            string adapterId,
+            string adapterInstanceId,
+            out byte[] hostToAddInKey,
+            out byte[] addInToHostKey)
         {
-            if (sharedSecret == null || sharedSecret.Length != NonceBytes)
-                throw new ArgumentException("Shared secret must be 32 bytes.", nameof(sharedSecret));
+            if (sharedSecret == null || sharedSecret.Length != SessionKeyBytes)
+                throw new ArgumentException("Shared Adapter secret (IKM) must be exactly 32 bytes.", nameof(sharedSecret));
             if (clientNonce32 == null || clientNonce32.Length != NonceBytes)
                 throw new ArgumentException("ClientNonce must be 32 bytes.", nameof(clientNonce32));
             if (serverNonce32 == null || serverNonce32.Length != NonceBytes)
                 throw new ArgumentException("ServerNonce must be 32 bytes.", nameof(serverNonce32));
+            if (string.IsNullOrWhiteSpace(adapterId) || string.IsNullOrWhiteSpace(adapterInstanceId))
+                throw new ArgumentException("AdapterId and AdapterInstanceId are required in HKDF context.");
 
-            // IKM bound to both fresh nonces (client + server transcript binding); salt = serverNonce.
-            byte[] ikm = new byte[clientNonce32.Length + serverNonce32.Length];
-            Buffer.BlockCopy(clientNonce32, 0, ikm, 0, clientNonce32.Length);
-            Buffer.BlockCopy(serverNonce32, 0, ikm, clientNonce32.Length, serverNonce32.Length);
+            byte[] nonceConcat = new byte[clientNonce32.Length + serverNonce32.Length];
+            Buffer.BlockCopy(clientNonce32, 0, nonceConcat, 0, clientNonce32.Length);
+            Buffer.BlockCopy(serverNonce32, 0, nonceConcat, clientNonce32.Length, serverNonce32.Length);
 
-            byte[] info = new UTF8Encoding(false).GetBytes(HkdfInfo + "|" + PilProtocol.ProtocolVersion);
-            byte[] prk;
-            using (var extractHmac = new HMACSHA256(serverNonce32))
+            byte[] salt;
+            using (var sha = SHA256.Create())
             {
-                prk = extractHmac.ComputeHash(ikm);
+                salt = sha.ComputeHash(nonceConcat);
             }
 
-            // Output length = 32 bytes => single T(1) block: HMAC(PRK, info || 0x01).
-            byte[] expandInput = new byte[info.Length + 1];
-            Buffer.BlockCopy(info, 0, expandInput, 0, info.Length);
-            expandInput[expandInput.Length - 1] = 0x01;
-
-            using (var expandHmac = new HMACSHA256(prk))
+            // RFC 5869 Extract: HMAC-Hash(salt, IKM) — IKM is the Adapter shared secret itself.
+            byte[] prk;
+            using (var extractHmac = new HMACSHA256(salt))
             {
-                return expandHmac.ComputeHash(expandInput);
+                prk = extractHmac.ComputeHash(sharedSecret);
+            }
+
+            hostToAddInKey = HkdfExpandSha256SingleBlock32(prk, BuildKeyInfo("K_HostToAddIn", adapterId, adapterInstanceId));
+            addInToHostKey = HkdfExpandSha256SingleBlock32(prk, BuildKeyInfo("K_AddInToHost", adapterId, adapterInstanceId));
+
+            // Defensive invariant (cryptographically guaranteed by distinct info labels): keys must never coincide.
+            if (CryptographicOperations.FixedTimeEquals(hostToAddInKey, addInToHostKey))
+                throw new CryptographicException("Directional HKDF keys unexpectedly coincide.");
+        }
+
+        private static byte[] BuildKeyInfo(string directionKeyLabel, string adapterId, string adapterInstanceId)
+        {
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, new UTF8Encoding(false)))
+            {
+                WriteStringField(bw, HkdfKeyDomain);
+                WriteStringField(bw, directionKeyLabel);
+                bw.Write(PilProtocol.ProtocolVersion);
+                WriteStringField(bw, adapterId);
+                WriteStringField(bw, adapterInstanceId);
+                bw.Flush();
+                return ms.ToArray();
+            }
+        }
+
+        private static byte[] HkdfExpandSha256SingleBlock32(byte[] prk32, byte[] info)
+        {
+            byte[] t1Input = new byte[info.Length + 1];
+            Buffer.BlockCopy(info, 0, t1Input, 0, info.Length);
+            t1Input[t1Input.Length - 1] = 0x01; // counter 0x01 for first 32-byte block
+            using (var hmac = new HMACSHA256(prk32))
+            {
+                return hmac.ComputeHash(t1Input);
             }
         }
 
@@ -195,10 +250,10 @@ namespace SolidPilot.ApplicationHost.Integration
     }
 
     /// <summary>
-    /// Host-side handshake service on test data: validates PilHello (version, AdapterKind, canonical GUIDs
-    /// AdapterId/AdapterInstanceId/BridgeInstanceId, 32-byte Base64URL ClientNonce), issues fresh CSPRNG ServerNonce
-    /// with HMAC-SHA256 ServerProof, verifies ClientProof in constant time.
-    /// Never contacts Windows Credential Manager and never persists secrets or Pairing records.
+    /// Host-side handshake service on test data for END-TO-END Host &lt;-&gt; AddIn authentication.
+    /// Bridge (transport proxy) never receives the secret store and never computes these proofs.
+    /// Proofs bind roles, nonces, IDs, ProtocolVersion and handshakeContextId (PilHello RequestId).
+    /// Derives two independent directional keys via HKDF with the shared secret as IKM.
     /// </summary>
     public sealed class PilHandshakeService
     {
@@ -224,7 +279,7 @@ namespace SolidPilot.ApplicationHost.Integration
             if (string.IsNullOrWhiteSpace(hello.AdapterId))
                 throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "AdapterId is required for trust evaluation.");
             if (string.IsNullOrWhiteSpace(hello.BridgeInstanceId))
-                throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "BridgeInstanceId is required on Bridge handshake.");
+                throw new IpcProtocolException(PilErrorCodes.InvalidPayload, "BridgeInstanceId is required on Bridge relay context.");
 
             try
             {
@@ -238,9 +293,8 @@ namespace SolidPilot.ApplicationHost.Integration
             return hello;
         }
 
-        public PilChallengePayload BuildChallenge(PilHelloPayload hello, out string serverNonce)
+        public PilChallengePayload BuildChallenge(PilHelloPayload hello, string handshakeContextId, out string serverNonce)
         {
-            // Loop to guarantee uniqueness among recent ServerNonce values (defense-in-depth alongside 256-bit CSPRNG).
             while (true)
             {
                 string candidate = PilCryptoPrimitives.GenerateBase64UrlRandom32();
@@ -273,7 +327,7 @@ namespace SolidPilot.ApplicationHost.Integration
                 if (secret != null)
                 {
                     serverProof = PilCryptoPrimitives.ComputeServerProofBase64Url(
-                        secret, hello.AdapterId, hello.AdapterInstanceId, hello.BridgeInstanceId, hello.ClientNonce, serverNonce);
+                        secret, hello.AdapterId, hello.AdapterInstanceId, hello.BridgeInstanceId, hello.ClientNonce, serverNonce, handshakeContextId);
                 }
             }
 
@@ -285,13 +339,10 @@ namespace SolidPilot.ApplicationHost.Integration
             };
         }
 
-        /// <summary>
-        /// Verifies PilAuthResponse proof in constant time. Returns a structured PilAuthResultPayload
-        /// (Success=false with a safe ErrorCode and generic Message on failure — never echoes nonces or proofs).
-        /// </summary>
         public async Task<PilAuthResultPayload> VerifyAuthResponseAsync(
             PilHelloPayload hello,
             string serverNonce,
+            string handshakeContextId,
             IpcEnvelope envelope,
             CancellationToken cancellationToken)
         {
@@ -302,7 +353,6 @@ namespace SolidPilot.ApplicationHost.Integration
                 return Failure(hello.AdapterInstanceId, PilErrorCodes.AdapterInstanceMismatch, "Adapter instance does not match handshake.");
             }
 
-            // Real PairingGrant redemption is NOT implemented at G-4: wire-supplied PairingGrant is never accepted.
             if (!string.IsNullOrWhiteSpace(response.PairingGrant))
             {
                 return Failure(hello.AdapterInstanceId, PilErrorCodes.PairingGrantInvalid, "PairingGrant redemption is not available.");
@@ -331,8 +381,8 @@ namespace SolidPilot.ApplicationHost.Integration
                 return Failure(hello.AdapterInstanceId, PilErrorCodes.AuthFailed, "Authentication failed.");
             }
 
-            byte[] expected = PilCryptoPrimitives.ComputeClientProof(
-                secret, hello.AdapterId, hello.AdapterInstanceId, hello.BridgeInstanceId, hello.ClientNonce, serverNonce);
+            byte[] expected = PilCryptoPrimitives.DecodeBase64UrlCanonical(PilCryptoPrimitives.ComputeClientProofBase64Url(
+                secret, hello.AdapterId, hello.AdapterInstanceId, hello.BridgeInstanceId, hello.ClientNonce, serverNonce, handshakeContextId));
 
             if (!CryptographicOperations.FixedTimeEquals(expected, proof))
             {
@@ -348,6 +398,23 @@ namespace SolidPilot.ApplicationHost.Integration
             };
         }
 
+        /// <summary>
+        /// Derives the two directional session keys AFTER ClientProof succeeded.
+        /// Returns null if no shared secret is available. Keys never leave endpoint memory via Bridge classes.
+        /// </summary>
+        public async Task<PilDirectionalKeyPair> DeriveDirectionalKeysAsync(PilHelloPayload hello, string serverNonceB64, CancellationToken cancellationToken)
+        {
+            if (_secretStore == null) return null;
+            byte[] secret = await _secretStore.GetSecretAsync(hello.AdapterId, cancellationToken).ConfigureAwait(false);
+            if (secret == null || secret.Length != PilCryptoPrimitives.SessionKeyBytes) return null;
+
+            byte[] cn = PilCryptoPrimitives.DecodeNonce32(hello.ClientNonce);
+            byte[] sn = PilCryptoPrimitives.DecodeNonce32(serverNonceB64);
+            byte[] h2a, a2h;
+            PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, cn, sn, hello.AdapterId, hello.AdapterInstanceId, out h2a, out a2h);
+            return new PilDirectionalKeyPair(h2a, a2h);
+        }
+
         private static PilAuthResultPayload Failure(string adapterInstanceId, string code, string message)
         {
             return new PilAuthResultPayload
@@ -358,6 +425,18 @@ namespace SolidPilot.ApplicationHost.Integration
                 ErrorCode = code,
                 Message = message
             };
+        }
+    }
+
+    public sealed class PilDirectionalKeyPair
+    {
+        public readonly byte[] HostToAddInKey;
+        public readonly byte[] AddInToHostKey;
+
+        public PilDirectionalKeyPair(byte[] hostToAddInKey, byte[] addInToHostKey)
+        {
+            HostToAddInKey = (byte[])hostToAddInKey.Clone();
+            AddInToHostKey = (byte[])addInToHostKey.Clone();
         }
     }
 }

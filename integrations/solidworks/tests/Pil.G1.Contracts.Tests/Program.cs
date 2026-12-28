@@ -5,9 +5,11 @@ using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -79,6 +81,7 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("19. G-4 Pairing test-only boundaries, consent modes and secret store isolation", TestG4PairingAndSecretBoundaryGroup);
             RunGroup("20. G-4 Real SQLite repository Fail-Closed for Ready (isolated temp DBs)", TestG4SqliteTrustFailClosedGroup);
             RunGroup("21. G-4 Real child ApplicationHost process, UI pipe isolation and L-Bridge-A lifecycle", TestG4ChildHostProcessGroup);
+            RunGroup("22. G-4 E2E Host<->AddIn HKDF/HMAC, strict replay sequence and opaque Bridge relay", TestG4EndToEndSecurityGroup);
 
             // Restore environment and verify the user's real DB (if any) was never modified.
             Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);
@@ -2848,35 +2851,104 @@ namespace Pil.G1.Contracts.Tests
             return client;
         }
 
-        private static void SendPilEnvelope(Stream stream, IpcEnvelope env)
+        // Per-Stream endpoint context for test client so existing helpers route post-handshake traffic through E2E protection.
+        private static readonly ConditionalWeakTable<Stream, SimulatedE2EClient> ClientContexts = new ConditionalWeakTable<Stream, SimulatedE2EClient>();
+
+        private static SimulatedE2EClient GetClientContext(Stream s)
         {
-            using (var cts = new CancellationTokenSource(5000))
-                IpcFraming.WriteFrameAsync(stream, PilMessageCodec.Encode(env), cts.Token).GetAwaiter().GetResult();
+            SimulatedE2EClient found;
+            if (ClientContexts.TryGetValue(s, out found)) return found;
+            var created = new SimulatedE2EClient(s);
+            ClientContexts.Add(s, created);
+            return created;
         }
 
-        private static IpcEnvelope ReadPilEnvelopeOrNull(Stream stream, int timeoutMs = 5000)
+        private static void SendRawBytes(Stream stream, byte[] bytes)
+        {
+            using (var cts = new CancellationTokenSource(5000))
+                IpcFraming.WriteFrameAsync(stream, bytes, cts.Token).GetAwaiter().GetResult();
+        }
+
+        private static byte[] ReadRawFrameOrNull(Stream stream, int timeoutMs)
         {
             using (var cts = new CancellationTokenSource(timeoutMs))
             {
                 try
                 {
-                    byte[] bytes = IpcFraming.ReadFrameAsync(stream, cts.Token).GetAwaiter().GetResult();
-                    return bytes == null ? null : PilMessageCodec.DecodeEnvelope(bytes);
+                    return IpcFraming.ReadFrameAsync(stream, cts.Token).GetAwaiter().GetResult();
                 }
                 catch (OperationCanceledException)
                 {
-                    throw new TimeoutException("Timed out reading PIL envelope after " + timeoutMs + " ms.");
+                    throw new TimeoutException("Timed out reading pipe frame after " + timeoutMs + " ms.");
                 }
                 catch (IOException)
                 {
-                    // Broken/closed Windows named pipe (ERROR_PIPE_NOT_CONNECTED / broken pipe) == peer closed pipe.
-                    return null;
+                    return null; // broken/closed pipe == EOF
                 }
                 catch (ObjectDisposedException)
                 {
                     return null;
                 }
             }
+        }
+
+        // Test client stream router: pre-handshake messages are PIL IpcEnvelope; after handshake ALL messages
+        // go through PilProtectedFrame (MAC + sequence) via the cached SimulatedE2EClient context for that Stream.
+        private static void SendPilEnvelope(Stream stream, IpcEnvelope env)
+        {
+            SimulatedE2EClient ctx = GetClientContext(stream);
+            if (ctx.Endpoint != null
+                && env.MessageType != PilMessageTypes.PilHello
+                && env.MessageType != PilMessageTypes.PilAuthResponse)
+            {
+                ctx.SendProtectedEnvelope(env);
+                return;
+            }
+
+            SendRawBytes(stream, PilMessageCodec.Encode(env));
+        }
+
+        private static IpcEnvelope ReadPilEnvelopeOrNull(Stream stream, int timeoutMs = 5000)
+        {
+            byte[] bytes = ReadRawFrameOrNull(stream, timeoutMs);
+            if (bytes == null) return null;
+
+            // Detect PilProtectedFrame by its top-level JSON properties (Sequence + Mac).
+            bool isProtected = false;
+            try
+            {
+                using (var doc = JsonDocument.Parse(bytes))
+                {
+                    isProtected = doc.RootElement.ValueKind == JsonValueKind.Object
+                        && doc.RootElement.TryGetProperty("Mac", out _)
+                        && doc.RootElement.TryGetProperty("Sequence", out _);
+                }
+            }
+            catch (JsonException)
+            {
+                return PilMessageCodec.DecodeEnvelope(bytes);
+            }
+
+            if (!isProtected)
+                return PilMessageCodec.DecodeEnvelope(bytes);
+
+            SimulatedE2EClient ctx = GetClientContext(stream);
+            PilProtectedFrame pf = PilProtectedFrameCodec.Decode(bytes);
+            if (ctx.Endpoint == null)
+                throw new InvalidOperationException("Received protected frame before E2E keys were derived.");
+
+            PilInboundVerificationResult vr = ctx.Endpoint.VerifyInboundFrame(pf);
+            if (!vr.Accepted)
+                throw new InvalidOperationException("Test client rejected inbound protected frame: " + vr.ErrorCode);
+
+            return new IpcEnvelope
+            {
+                ProtocolVersion = PilProtocol.ProtocolVersion,
+                MessageId = vr.MessageId,
+                MessageType = vr.MessageType,
+                RequestId = vr.RequestId,
+                Payload = vr.Payload
+            };
         }
 
         private static PilHelloPayload MakeHello(string adapterId, string instanceId, string bridgeInstanceId)
@@ -2888,39 +2960,141 @@ namespace Pil.G1.Contracts.Tests
                 ClientNonce = PilCryptoPrimitives.GenerateBase64UrlRandom32(),
                 AdapterId = adapterId,
                 BridgeInstanceId = bridgeInstanceId,
-                ClientVersion = "test-bridge-1.0"
+                ClientVersion = "simulated-addin-1.0"
             };
         }
 
-        // Performs client handshake through PilHello -> PilChallenge -> PilAuthResponse and returns final envelope
-        // (PilAuthResult or PilError or null on EOF). ClientProof uses proofSecret (for wrong-key negative tests).
+        // Simulated end-to-end client endpoint (used as AddIn endpoint role). Holds test secret in memory,
+        // computes ClientProof itself and verifies ServerProof and post-handshake frame MACs.
+        private sealed class SimulatedE2EClient
+        {
+            public readonly Stream Stream;
+            public PilEndToEndEndpoint Endpoint { get; private set; }
+            public string LastClientNonce { get; private set; }
+            public string LastServerNonce { get; private set; }
+            public string LastServerProof { get; private set; }
+            public string LastHandshakeContextId { get; private set; }
+            public bool LastServerProofVerified { get; private set; }
+
+            public SimulatedE2EClient(Stream stream) { Stream = stream; }
+
+            // Performs Host <-> AddIn handshake on the given pipe stream and returns the received PilAuthResult IpcEnvelope
+            // (or PilError / null envelope when server rejects earlier). Sets Endpoint keys on Success.
+            public IpcEnvelope PerformHandshake(string adapterId, string instanceId, string bridgeInstanceId, byte[] overrideClientSecret)
+            {
+                byte[] sharedSecret = overrideClientSecret ?? PilTestSecretFixture.GetTestSecret(adapterId);
+                PilHelloPayload hello = MakeHello(adapterId, instanceId, bridgeInstanceId);
+                LastClientNonce = hello.ClientNonce;
+                string contextId = Guid.NewGuid().ToString("N");
+                LastHandshakeContextId = contextId;
+
+                SendRawBytes(Stream, PilMessageCodec.Encode(PilMessageCodec.Create(PilMessageTypes.PilHello, contextId, hello)));
+                IpcEnvelope chEnv = ReadPlainEnvelopeOnly(5000);
+                if (chEnv == null || chEnv.MessageType != PilMessageTypes.PilChallenge)
+                    return chEnv;
+
+                PilChallengePayload challenge = PilMessageCodec.GetPayload<PilChallengePayload>(chEnv);
+                LastServerNonce = challenge.ServerNonce;
+                LastServerProof = challenge.ServerProof;
+                string expectedServerProof = PilCryptoPrimitives.ComputeServerProofBase64Url(
+                    sharedSecret, adapterId, instanceId, bridgeInstanceId, hello.ClientNonce, challenge.ServerNonce, contextId);
+                LastServerProofVerified = string.Equals(challenge.ServerProof, expectedServerProof, StringComparison.Ordinal);
+
+                string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(
+                    sharedSecret, adapterId, instanceId, bridgeInstanceId, hello.ClientNonce, challenge.ServerNonce, contextId);
+
+                var authResp = PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"),
+                    new PilAuthResponsePayload { AdapterInstanceId = instanceId, ClientProof = proof });
+                SendRawBytes(Stream, PilMessageCodec.Encode(authResp));
+
+                IpcEnvelope authEnv = ReadPlainEnvelopeOnly(5000);
+                if (authEnv != null && authEnv.MessageType == PilMessageTypes.PilAuthResult)
+                {
+                    var res = PilMessageCodec.GetPayload<PilAuthResultPayload>(authEnv);
+                    if (res.Success)
+                    {
+                        byte[] h2a, a2h;
+                        PilCryptoPrimitives.DeriveDirectionalSessionKeys(
+                            sharedSecret,
+                            PilCryptoPrimitives.DecodeNonce32(hello.ClientNonce),
+                            PilCryptoPrimitives.DecodeNonce32(challenge.ServerNonce),
+                            adapterId, instanceId,
+                            out h2a, out a2h);
+                        Endpoint = PilEndToEndEndpoint.CreateForAddIn(h2a, a2h);
+                    }
+                }
+
+                return authEnv;
+            }
+
+            private IpcEnvelope ReadPlainEnvelopeOnly(int timeoutMs)
+            {
+                byte[] b = ReadRawFrameOrNull(Stream, timeoutMs);
+                return b == null ? null : PilMessageCodec.DecodeEnvelope(b);
+            }
+
+            public void SendProtectedEnvelope(IpcEnvelope env)
+            {
+                if (Endpoint == null) throw new InvalidOperationException("No E2E endpoint keys established yet.");
+                string opId = PilEndToEndEndpoint.ExtractOperationId(env.Payload);
+                PilProtectedFrame frame = Endpoint.CreateProtectedFrame(env.MessageType, env.RequestId, opId, env.Payload);
+                SendRawBytes(Stream, PilProtectedFrameCodec.Encode(frame));
+            }
+
+            public void SendProtectedFrameObject(PilProtectedFrame frame)
+            {
+                SendRawBytes(Stream, PilProtectedFrameCodec.Encode(frame));
+            }
+
+            // Reads and cryptographically verifies an inbound protected frame (MAC first, then sequence) WITHOUT auto-masking errors.
+            public PilInboundVerificationResult ReadVerifiedInbound(int timeoutMs, out PilProtectedFrame receivedFrame)
+            {
+                byte[] bytes = ReadRawFrameOrNull(Stream, timeoutMs);
+                if (bytes == null)
+                {
+                    receivedFrame = null;
+                    return new PilInboundVerificationResult { Accepted = false, ErrorCode = "Eof" };
+                }
+                receivedFrame = PilProtectedFrameCodec.Decode(bytes);
+                return Endpoint.VerifyInboundFrame(receivedFrame);
+            }
+
+            public void SendProtectedDto<T>(string messageType, string requestId, T dto)
+            {
+                string json = PilEndToEndEndpoint.SerializeInnerDto(dto);
+                string opId = PilEndToEndEndpoint.ExtractOperationId(json);
+                PilProtectedFrame frame = Endpoint.CreateProtectedFrame(messageType, requestId, opId, json);
+                SendProtectedFrameObject(frame);
+            }
+
+            public IpcEnvelope ReadVerifiedInnerEnvelope(int timeoutMs, out string errorCode)
+            {
+                PilProtectedFrame frame;
+                PilInboundVerificationResult vr = ReadVerifiedInbound(timeoutMs, out frame);
+                errorCode = vr.ErrorCode;
+                if (!vr.Accepted) return null;
+                return new IpcEnvelope
+                {
+                    ProtocolVersion = PilProtocol.ProtocolVersion,
+                    MessageId = vr.MessageId,
+                    MessageType = vr.MessageType,
+                    RequestId = vr.RequestId,
+                    Payload = vr.Payload
+                };
+            }
+        }
+
         private static IpcEnvelope RunClientHandshakeToAuthResult(
             Stream s, string adapterId, string instanceId, string bridgeInstanceId, byte[] proofSecret, out PilChallengePayload challenge, out string capturedHelloRequestId)
         {
-            PilHelloPayload hello = MakeHello(adapterId, instanceId, bridgeInstanceId);
-            string helloReqId = Guid.NewGuid().ToString("N");
-            capturedHelloRequestId = helloReqId;
-            challenge = null;
-
-            SendPilEnvelope(s, PilMessageCodec.Create(PilMessageTypes.PilHello, helloReqId, hello));
-            IpcEnvelope challengeEnv = ReadPilEnvelopeOrNull(s, 5000);
-            if (challengeEnv == null || challengeEnv.MessageType != PilMessageTypes.PilChallenge)
-                return challengeEnv;
-
-            challenge = PilMessageCodec.GetPayload<PilChallengePayload>(challengeEnv);
-            string serverExpected = PilCryptoPrimitives.ComputeServerProofBase64Url(
-                PilTestSecretFixture.GetTestSecret(adapterId), adapterId, instanceId, bridgeInstanceId, hello.ClientNonce, challenge.ServerNonce);
-            if (challenge.ServerProof == null || challenge.ServerProof != serverExpected)
-                throw new InvalidOperationException("ServerProof verification failed in test client (server HMAC mismatch).");
-
-            byte[] secret = proofSecret ?? PilTestSecretFixture.GetTestSecret(adapterId);
-            string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(
-                secret, adapterId, instanceId, bridgeInstanceId, hello.ClientNonce, challenge.ServerNonce);
-
-            SendPilEnvelope(s, PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"),
-                new PilAuthResponsePayload { AdapterInstanceId = instanceId, ClientProof = proof }));
-
-            return ReadPilEnvelopeOrNull(s, 5000);
+            SimulatedE2EClient ctx = GetClientContext(s);
+            IpcEnvelope result = ctx.PerformHandshake(adapterId, instanceId, bridgeInstanceId, proofSecret);
+            challenge = ctx.LastServerNonce != null
+                ? new PilChallengePayload { AdapterInstanceId = instanceId, ServerNonce = ctx.LastServerNonce, ServerProof = ctx.LastServerProof }
+                : null;
+            // Preserve full ServerNonce/ServerProof challenge for callers that need ServerProof:
+            capturedHelloRequestId = ctx.LastHandshakeContextId;
+            return result;
         }
 
         private static IpcEnvelope DoClientRegistration(Stream s, string adapterId, string instanceId, string bridgeInstanceId, int contractVersion = 1, List<string> caps = null)
@@ -3124,29 +3298,47 @@ namespace Pil.G1.Contracts.Tests
                 string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
                 byte[] key = PilTestSecretFixture.GenerateRandomSecret32();
 
-                string cp1 = PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, sn);
-                string cp2 = PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, sn);
-                string sp = PilCryptoPrimitives.ComputeServerProofBase64Url(key, aid, iid, bid, cn, sn);
+                string ctx = "ctx-" + Guid.NewGuid().ToString("N");
+                string cp1 = PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, sn, ctx);
+                string cp2 = PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, sn, ctx);
+                string sp = PilCryptoPrimitives.ComputeServerProofBase64Url(key, aid, iid, bid, cn, sn, ctx);
                 Check(cp1 == cp2, "HMAC proof deterministic for identical inputs");
                 Check(cp1.Length == 43 && !cp1.Contains("="), "HMAC proof is 32-byte Base64URL without padding");
-                Check(cp1 != sp, "ClientProof and ServerProof differ for identical nonces (purpose/label separation)");
+                Check(cp1 != sp, "ClientProof and ServerProof differ for identical nonces (role/purpose separation)");
 
-                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, NewLowerGuid(), iid, bid, cn, sn), "Proof bound to AdapterId");
-                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, NewLowerGuid(), bid, cn, sn), "Proof bound to AdapterInstanceId");
-                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, NewLowerGuid(), cn, sn), "Proof bound to BridgeInstanceId");
-                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn), "Proof bound to ClientNonce");
-                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, PilCryptoPrimitives.GenerateBase64UrlRandom32()), "Proof bound to ServerNonce");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, NewLowerGuid(), iid, bid, cn, sn, ctx), "Proof bound to AdapterId");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, NewLowerGuid(), bid, cn, sn, ctx), "Proof bound to AdapterInstanceId");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, NewLowerGuid(), cn, sn, ctx), "Proof bound to BridgeInstanceId");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn, ctx), "Proof bound to ClientNonce");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, PilCryptoPrimitives.GenerateBase64UrlRandom32(), ctx), "Proof bound to ServerNonce");
+                Check(cp1 != PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn, sn, "other-" + ctx), "Proof bound to handshake context ID");
 
                 bool paddedNonceRejected = false;
-                try { PilCryptoPrimitives.ComputeClientProof(key, aid, iid, bid, cn + "=", sn); } catch (Exception) { paddedNonceRejected = true; }
+                try { PilCryptoPrimitives.ComputeClientProofBase64Url(key, aid, iid, bid, cn + "=", sn, ctx); } catch (Exception) { paddedNonceRejected = true; }
                 Check(paddedNonceRejected, "Padded non-canonical nonce rejected by proof builder");
 
-                // HKDF-SHA256 session key derivation
-                byte[] k1 = PilCryptoPrimitives.DeriveSessionKey(key, PilCryptoPrimitives.DecodeNonce32(cn), PilCryptoPrimitives.DecodeNonce32(sn));
-                byte[] k2 = PilCryptoPrimitives.DeriveSessionKey(key, PilCryptoPrimitives.DecodeNonce32(cn), PilCryptoPrimitives.DecodeNonce32(sn));
-                Check(k1.Length == 32 && k1.SequenceEqual(k2), "HKDF-SHA256 derives deterministic 32-byte session key");
-                byte[] k3 = PilCryptoPrimitives.DeriveSessionKey(key, PilCryptoPrimitives.DecodeNonce32(cn), PilCryptoPrimitives.DecodeNonce32(PilCryptoPrimitives.GenerateBase64UrlRandom32()));
-                Check(!k1.SequenceEqual(k3), "Session key differs with fresh ServerNonce (forward key separation)");
+                // HKDF-SHA256 directional keys: IKM = shared secret (verified!), salt = nonces hash, distinct per direction
+                byte[] cn32 = PilCryptoPrimitives.DecodeNonce32(cn), sn32 = PilCryptoPrimitives.DecodeNonce32(sn);
+                byte[] kH2A_1, kA2H_1, kH2A_2, kA2H_2;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, aid, iid, out kH2A_1, out kA2H_1);
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, aid, iid, out kH2A_2, out kA2H_2);
+                Check(kH2A_1.Length == 32 && kA2H_1.Length == 32, "Both directional keys are 32 bytes");
+                Check(kH2A_1.SequenceEqual(kH2A_2) && kA2H_1.SequenceEqual(kA2H_2), "Directional keys deterministic for same secret/nonces/IDs");
+                Check(!kH2A_1.SequenceEqual(kA2H_1), "K_HostToAddIn != K_AddInToHost (keys separated by direction, never one key for both)");
+
+                byte[] otherSecret = PilTestSecretFixture.GenerateRandomSecret32();
+                byte[] kH2A_other, kA2H_other;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(otherSecret, cn32, sn32, aid, iid, out kH2A_other, out kA2H_other);
+                Check(!kH2A_1.SequenceEqual(kH2A_other) && !kA2H_1.SequenceEqual(kA2H_other),
+                    "Shared Adapter secret (IKM) REALLY participates: changing secret changes BOTH directional keys");
+
+                byte[] kH2A_nonceChanged, kA2H_nonceChanged;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, PilCryptoPrimitives.DecodeNonce32(PilCryptoPrimitives.GenerateBase64UrlRandom32()), aid, iid, out kH2A_nonceChanged, out kA2H_nonceChanged);
+                Check(!kH2A_1.SequenceEqual(kH2A_nonceChanged), "Fresh ServerNonce (salt/context) also separates session keys across sessions");
+
+                byte[] kH2A_otherAdapter, kA2H_otherAdapter;
+                PilCryptoPrimitives.DeriveDirectionalSessionKeys(key, cn32, sn32, NewLowerGuid(), iid, out kH2A_otherAdapter, out kA2H_otherAdapter);
+                Check(!kH2A_1.SequenceEqual(kH2A_otherAdapter), "HKDF key context binds AdapterId and session context");
             });
 
             RunTest("Strict monotonic 64-bit sequence model: separate per direction, repeated/smaller rejected", () =>
@@ -3387,10 +3579,11 @@ namespace Pil.G1.Contracts.Tests
                     using (var client = ConnectPipeClient(pipe))
                     {
                         PilHelloPayload hello = MakeHello(aid, iid, bid);
-                        SendPilEnvelope(client, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), hello));
+                        string mismatchHelloCtx = Guid.NewGuid().ToString("N");
+                        SendPilEnvelope(client, PilMessageCodec.Create(PilMessageTypes.PilHello, mismatchHelloCtx, hello));
                         var ch = PilMessageCodec.GetPayload<PilChallengePayload>(ReadPilEnvelopeOrNull(client));
                         string otherId = NewLowerGuid();
-                        string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, otherId, bid, hello.ClientNonce, ch.ServerNonce);
+                        string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, otherId, bid, hello.ClientNonce, ch.ServerNonce, mismatchHelloCtx);
                         SendPilEnvelope(client, PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"), new PilAuthResponsePayload { AdapterInstanceId = otherId, ClientProof = proof }));
                         IpcEnvelope resEnv = ReadPilEnvelopeOrNull(client, 4000);
                         Check(resEnv != null && resEnv.MessageType == PilMessageTypes.PilAuthResult, "Mismatch AdapterInstanceId answered with PilAuthResult");
@@ -3509,12 +3702,13 @@ namespace Pil.G1.Contracts.Tests
                     using (var first = ConnectPipeClient(pipe))
                     {
                         PilHelloPayload hello = MakeHello(aid, iid, bid);
-                        SendPilEnvelope(first, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), hello));
+                        string replayHelloCtx = Guid.NewGuid().ToString("N");
+                        SendPilEnvelope(first, PilMessageCodec.Create(PilMessageTypes.PilHello, replayHelloCtx, hello));
                         savedClientNonce = hello.ClientNonce;
                         IpcEnvelope chEnv = ReadPilEnvelopeOrNull(first);
                         var ch = PilMessageCodec.GetPayload<PilChallengePayload>(chEnv);
                         savedServerNonce = ch.ServerNonce;
-                        string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, iid, bid, savedClientNonce, savedServerNonce);
+                        string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, iid, bid, savedClientNonce, savedServerNonce, replayHelloCtx);
                         replayAuth = PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"), new PilAuthResponsePayload { AdapterInstanceId = iid, ClientProof = proof });
                         SendPilEnvelope(first, replayAuth);
                         Check(PilMessageCodec.GetPayload<PilAuthResultPayload>(ReadPilEnvelopeOrNull(first)).Success, "Original session authenticated");
@@ -4233,13 +4427,14 @@ namespace Pil.G1.Contracts.Tests
                         {
                             // Attempt to use the public test fixture formula on a non-test pipe name -> server has NO test secret store!
                             PilHelloPayload hello = MakeHello(aid, NewLowerGuid(), NewLowerGuid());
-                            SendPilEnvelope(b, PilMessageCodec.Create(PilMessageTypes.PilHello, Guid.NewGuid().ToString("N"), hello));
+                            string nonTestCtx = Guid.NewGuid().ToString("N");
+                            SendPilEnvelope(b, PilMessageCodec.Create(PilMessageTypes.PilHello, nonTestCtx, hello));
                             IpcEnvelope chEnv = ReadPilEnvelopeOrNull(b, 5000);
                             Check(chEnv == null || chEnv.MessageType == PilMessageTypes.PilChallenge, "Non-test pipe answered with challenge (or rejected)");
                             if (chEnv != null && chEnv.MessageType == PilMessageTypes.PilChallenge)
                             {
                                 var ch = PilMessageCodec.GetPayload<PilChallengePayload>(chEnv);
-                                string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, hello.AdapterInstanceId, hello.BridgeInstanceId, hello.ClientNonce, ch.ServerNonce);
+                                string proof = PilCryptoPrimitives.ComputeClientProofBase64Url(PilTestSecretFixture.GetTestSecret(aid), aid, hello.AdapterInstanceId, hello.BridgeInstanceId, hello.ClientNonce, ch.ServerNonce, nonTestCtx);
                                 SendPilEnvelope(b, PilMessageCodec.Create(PilMessageTypes.PilAuthResponse, Guid.NewGuid().ToString("N"), new PilAuthResponsePayload { AdapterInstanceId = hello.AdapterInstanceId, ClientProof = proof }));
                                 IpcEnvelope r = ReadPilEnvelopeOrNull(b, 5000);
                                 Check(r != null && r.MessageType == PilMessageTypes.PilAuthResult && !PilMessageCodec.GetPayload<PilAuthResultPayload>(r).Success,
@@ -4257,6 +4452,590 @@ namespace Pil.G1.Contracts.Tests
                         SqliteConnection.ClearAllPools();
                     }
                 }
+            });
+        }
+
+        // Pure opaque Bridge relay across two Named Pipes: Host-facing pipe client <-> AddIn-facing pipe server.
+        // Constructor receives ONLY pipe names. Contains NO secret, NO key, NO endpoint, and never parses frame payloads.
+        private sealed class OpaqueBridgePipeProxy : IDisposable
+        {
+            private readonly string _hostPipeName;
+            private readonly string _addInPipeName;
+            private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+            private NamedPipeClientStream _hostLeg;
+            private NamedPipeServerStream _addInLeg;
+            private readonly List<Task> _pumps = new List<Task>();
+
+            // Test-only adversarial hooks (null by default = byte-for-byte unchanged forwarding). Bridge itself holds no keys.
+            public Func<byte[], byte[]> AdversarialMutateAddInToHost;
+            public Func<byte[], byte[]> AdversarialMutateHostToAddIn;
+            public int FramesRelayedAddInToHost { get; private set; }
+            public int FramesRelayedHostToAddIn { get; private set; }
+
+            public OpaqueBridgePipeProxy(string hostPipeName, string addInPipeName)
+            {
+                if (!hostPipeName.StartsWith("SolidPilot.Test.", StringComparison.Ordinal)
+                    || !addInPipeName.StartsWith("SolidPilot.Test.", StringComparison.Ordinal))
+                    throw new ArgumentException("Opaque test Bridge proxy allowed only on SolidPilot.Test.* pipes.");
+                _hostPipeName = hostPipeName;
+                _addInPipeName = addInPipeName;
+            }
+
+            public async Task OpenPipesAsync(CancellationToken cancellationToken)
+            {
+                _hostLeg = new NamedPipeClientStream(".", _hostPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                using (var connectCts = new CancellationTokenSource(8000))
+                    await _hostLeg.ConnectAsync(connectCts.Token).ConfigureAwait(false);
+
+                _addInLeg = new NamedPipeServerStream(_addInPipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await _addInLeg.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+                _pumps.Add(PumpRawFramesAsync(_addInLeg, _hostLeg, true));
+                _pumps.Add(PumpRawFramesAsync(_hostLeg, _addInLeg, false));
+            }
+
+            private async Task PumpRawFramesAsync(Stream src, Stream dst, bool fromAddIn)
+            {
+                try
+                {
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        byte[] frame = await IpcFraming.ReadFrameAsync(src, _cts.Token).ConfigureAwait(false);
+                        if (frame == null) break;
+
+                        if (fromAddIn)
+                        {
+                            if (AdversarialMutateAddInToHost != null) frame = AdversarialMutateAddInToHost(frame);
+                            FramesRelayedAddInToHost++;
+                        }
+                        else
+                        {
+                            if (AdversarialMutateHostToAddIn != null) frame = AdversarialMutateHostToAddIn(frame);
+                            FramesRelayedHostToAddIn++;
+                        }
+
+                        if (frame == null || frame.Length == 0) continue; // drop only if attack hook explicitly drops frame
+                        await IpcFraming.WriteFrameAsync(dst, frame, _cts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+
+            public void CutBothLinks()
+            {
+                try { _hostLeg.Dispose(); } catch { }
+                try { _addInLeg.Dispose(); } catch { }
+            }
+
+            public void Dispose()
+            {
+                try { _cts.Cancel(); } catch { }
+                CutBothLinks();
+                try { Task.WhenAny(Task.WhenAll(_pumps), Task.Delay(TimeSpan.FromSeconds(3))).GetAwaiter().GetResult(); } catch { }
+                try { _cts.Dispose(); } catch { }
+            }
+        }
+
+        private sealed class E2EChainContext : IDisposable
+        {
+            public string HostPipeName;
+            public string AddInPipeName;
+            public string AdapterId;
+            public string InstanceId;
+            public string BridgeInstanceId;
+            public byte[] SharedSecret;
+            public InMemoryAdapterRegistry Registry;
+            public PilBridgeServer HostServer;
+            public CancellationTokenSource HostCts;
+            public Task HostServerTask;
+            public OpaqueBridgePipeProxy Bridge;
+            public NamedPipeClientStream AddInStream;
+            public SimulatedE2EClient AddIn;
+
+            public static E2EChainContext Open(byte[] explicitSecret = null, string status = "Active")
+            {
+                var ctx = new E2EChainContext
+                {
+                    HostPipeName = "SolidPilot.Test.Bridge." + Guid.NewGuid().ToString("N"),
+                    AddInPipeName = "SolidPilot.Test.AddIn." + Guid.NewGuid().ToString("N"),
+                    AdapterId = NewLowerGuid(),
+                    InstanceId = NewLowerGuid(),
+                    BridgeInstanceId = NewLowerGuid(),
+                    SharedSecret = explicitSecret ?? PilTestSecretFixture.GenerateRandomSecret32(),
+                    Registry = new InMemoryAdapterRegistry(),
+                    HostCts = new CancellationTokenSource()
+                };
+                ctx.Registry.SeedFixture(new PilAdapterRecord
+                {
+                    AdapterId = ctx.AdapterId, AdapterKind = "solidworks", Status = status, CreatedUtc = "t", UpdatedUtc = "t"
+                });
+
+                var store = new InMemoryAdapterSecretStore();
+                store.Put(ctx.AdapterId, ctx.SharedSecret);
+                var handshake = new PilHandshakeService(store);
+                var consent = new TestOnlyPairingConsentProvider(ctx.HostPipeName);
+                var sessionOpts = new PilBridgeSessionOptions
+                {
+                    TestOnlyMode = true,
+                    PreAuthTimeout = TimeSpan.FromSeconds(5),
+                    PermissionRules = FoundationAllowRules()
+                };
+
+                ctx.HostServer = new PilBridgeServer(ctx.HostPipeName, (stream, ct) => new PilBridgeSession(
+                    stream, ctx.HostPipeName, handshake, ctx.Registry, consent, sessionOpts));
+
+                ctx.HostServerTask = Task.Run(async () =>
+                {
+                    try { await ctx.HostServer.RunAsync(ctx.HostCts.Token); } catch (OperationCanceledException) { }
+                });
+
+                ctx.Bridge = new OpaqueBridgePipeProxy(ctx.HostPipeName, ctx.AddInPipeName);
+                // Bridge opens host-side pipe and listens for AddIn client on AddIn pipe concurrently.
+                Task bridgeOpen = Task.Run(async () =>
+                {
+                    await ctx.Bridge.OpenPipesAsync(ctx.HostCts.Token);
+                });
+
+                // AddIn endpoint client connects to Bridge's AddIn pipe
+                ctx.AddInStream = ConnectPipeClient(ctx.AddInPipeName, 8000);
+                Task finishedBridgeOpen = Task.WhenAny(bridgeOpen, Task.Delay(TimeSpan.FromSeconds(12))).GetAwaiter().GetResult();
+                if (!ReferenceEquals(finishedBridgeOpen, bridgeOpen)) throw new TimeoutException("Opaque Bridge proxy did not connect pipes within timeout.");
+                bridgeOpen.GetAwaiter().GetResult();
+                ctx.AddIn = new SimulatedE2EClient(ctx.AddInStream);
+                return ctx;
+            }
+
+            public IpcEnvelope Handshake()
+            {
+                return AddIn.PerformHandshake(AdapterId, InstanceId, BridgeInstanceId, SharedSecret);
+            }
+
+            public AdapterRegistrationResultPayload RegisterReady()
+            {
+                AddIn.SendProtectedDto(PilMessageTypes.AdapterRegistration, Guid.NewGuid().ToString("N"),
+                    new AdapterRegistrationPayload
+                    {
+                        AdapterId = AdapterId,
+                        AdapterInstanceId = InstanceId,
+                        AdapterKind = "solidworks",
+                        ContractVersion = PilProtocol.ProtocolVersion,
+                        BridgeInstanceId = BridgeInstanceId,
+                        Capabilities = new List<string> { "Diagnostic.Ping", "Diagnostic.GetCadStatus" }
+                    });
+                string err;
+                IpcEnvelope resp = AddIn.ReadVerifiedInnerEnvelope(5000, out err);
+                return resp != null ? PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(resp) : null;
+            }
+
+            public void Dispose()
+            {
+                try { AddInStream.Close(); } catch { }
+                try { Bridge.Dispose(); } catch { }
+                try { HostCts.Cancel(); } catch { }
+                try { Task.WhenAny(HostServerTask, Task.Delay(TimeSpan.FromSeconds(6))).GetAwaiter().GetResult(); } catch { }
+                try { HostCts.Dispose(); } catch { }
+            }
+        }
+
+        private static object GetPrivateField(object obj, string name)
+        {
+            return obj.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(obj);
+        }
+
+        private static void SetPrivateField(object obj, string name, object value)
+        {
+            obj.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).SetValue(obj, value);
+        }
+
+        private static PilProtectedFrame MakeSignedFrame(byte[] key, string direction, long seq, string msgType, string requestId, string operationId, string payloadJson)
+        {
+            var f = new PilProtectedFrame
+            {
+                Version = PilProtectedFrameCodec.EnvelopeFormatVersion,
+                Direction = direction,
+                Sequence = seq,
+                MessageType = msgType,
+                MessageId = Guid.NewGuid().ToString("D"),
+                RequestId = requestId,
+                OperationId = operationId,
+                Payload = payloadJson
+            };
+            f.Mac = PilProtectedFrameCodec.ComputeMacBase64Url(key, f);
+            return f;
+        }
+
+        private static void DerivePairForTest(out byte[] h2a, out byte[] a2h, byte[] secret, string cnB64, string snB64, string aid, string iid)
+        {
+            PilCryptoPrimitives.DeriveDirectionalSessionKeys(secret, PilCryptoPrimitives.DecodeNonce32(cnB64), PilCryptoPrimitives.DecodeNonce32(snB64), aid, iid, out h2a, out a2h);
+        }
+
+        private static void TestG4EndToEndSecurityGroup()
+        {
+            // 1 & 3. Full E2E handshake and two-way protected working messages through real opaque Bridge proxy across 2 Named Pipes.
+            RunTest("1, 3. E2E handshake over opaque Bridge on two Named Pipes + authenticated Host<->AddIn working frames both ways", () =>
+            {
+                using (var chain = E2EChainContext.Open())
+                {
+                    IpcEnvelope authEnv = chain.Handshake();
+                    Check(authEnv != null && authEnv.MessageType == PilMessageTypes.PilAuthResult, "Received PilAuthResult through opaque Bridge");
+                    var auth = PilMessageCodec.GetPayload<PilAuthResultPayload>(authEnv);
+                    Check(auth.Success && auth.State == PilConnectionStates.Authenticated, "Handshake succeeds with correct shared CSPRNG secret (relayed via Bridge)");
+                    Check(chain.AddIn.LastServerProofVerified && chain.AddIn.Endpoint != null, "AddIn verified ServerProof and derived E2E directional keys locally");
+
+                    var reg = chain.RegisterReady();
+                    Check(reg != null && reg.Accepted && reg.State == PilConnectionStates.Ready, "Post-handshake AdapterRegistration protected and Ready reached");
+
+                    // Host -> AddIn protected command. Note: protected AdapterRegistrationResult already consumed Host outbound seq=1.
+                    PilBridgeSession hostSession = chain.HostServer.LastSession;
+                    Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Ready, 2000), "Host session Ready");
+                    Check(chain.AddIn.Endpoint.LastReceivedSequence == 1, "AdapterRegistrationResult arrived protected at sequence 1");
+                    var t1 = hostSession.GetCadStatusAsync(true, CancellationToken.None);
+                    string e1;
+                    IpcEnvelope innerCmd1 = chain.AddIn.ReadVerifiedInnerEnvelope(5000, out e1);
+                    Check(innerCmd1 != null && innerCmd1.MessageType == PilMessageTypes.PilGetCadStatus && chain.AddIn.Endpoint.LastReceivedSequence == 2,
+                        "Host->AddIn command MAC verified, sequence = 2 (monotonic after registration result seq=1)");
+
+                    // AddIn -> Host protected response verified on Host
+                    var req1 = PilMessageCodec.GetPayload<PilGetCadStatusRequestPayload>(innerCmd1);
+                    chain.AddIn.SendProtectedDto(PilMessageTypes.PilGetCadStatusResponse, innerCmd1.RequestId, new PilGetCadStatusResponsePayload
+                    {
+                        OperationId = req1.OperationId, Status = PilOperationStatuses.Completed, ModelStateUnknown = false, CompletedUtc = DateTime.UtcNow.ToString("O")
+                    });
+                    var r1 = t1.GetAwaiter().GetResult();
+                    Check(r1.Status == PilOperationStatuses.Completed, "AddIn->Host protected response MAC+sequence verified by Host and completed operation");
+
+                    // Second outbound command from Host -> sequence 3 (after reg result seq=1 and command seq=2)
+                    var t2 = hostSession.PingBridgeAsync("ping-e2e-2", CancellationToken.None);
+                    IpcEnvelope innerCmd2 = chain.AddIn.ReadVerifiedInnerEnvelope(5000, out e1);
+                    Check(innerCmd2 != null && innerCmd2.MessageType == PilMessageTypes.PilPing && chain.AddIn.Endpoint.LastReceivedSequence == 3, "Host->AddIn next message sequence = 3 (monotonic)");
+                    chain.AddIn.SendProtectedDto(PilMessageTypes.PilPingResponse, innerCmd2.RequestId, new PilPingResponsePayload
+                    {
+                        Echo = "ping-e2e-2", ResponderRole = "AddIn", RespondedUtc = DateTime.UtcNow.ToString("O")
+                    });
+                    Check(t2.GetAwaiter().GetResult().Status == PilOperationStatuses.Completed, "Second AddIn->Host response verified and completed");
+
+                    Check(chain.Bridge.FramesRelayedHostToAddIn >= 4 && chain.Bridge.FramesRelayedAddInToHost >= 3, "Opaque Bridge relayed protected frames between Host and AddIn pipes without parsing them");
+                    Check(chain.Registry.WriteCallCount == 0, "Bridge/session never wrote trust registry");
+                }
+            });
+
+            // 2. Wrong secret handshake rejected end-to-end; Bridge has no key to "fix" it.
+            RunTest("2. Handshake fails when AddIn uses wrong shared secret (Bridge cannot repair)", () =>
+            {
+                using (var chain = E2EChainContext.Open())
+                {
+                    byte[] wrongClientSecret = PilTestSecretFixture.GenerateRandomSecret32();
+                    IpcEnvelope authEnv = chain.AddIn.PerformHandshake(chain.AdapterId, chain.InstanceId, chain.BridgeInstanceId, wrongClientSecret);
+                    Check(authEnv != null && authEnv.MessageType == PilMessageTypes.PilAuthResult, "Wrong secret answered with PilAuthResult");
+                    var r = PilMessageCodec.GetPayload<PilAuthResultPayload>(authEnv);
+                    Check(!r.Success && r.ErrorCode == PilErrorCodes.AuthFailed, "Wrong secret ClientProof rejected with AuthFailed");
+                    Check(chain.AddIn.Endpoint == null, "No session keys derived on failed handshake");
+                }
+            });
+
+            // 4. Directional key independence and cross-direction reflection rejection.
+            RunTest("4. Directional keys independent: frame signed with K_HostToAddIn cannot pass as AddIn->Host", () =>
+            {
+                string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                byte[] secret = PilTestSecretFixture.GenerateRandomSecret32();
+                byte[] h2a, a2h;
+                DerivePairForTest(out h2a, out a2h, secret, cn, sn, NewLowerGuid(), NewLowerGuid());
+                Check(!h2a.SequenceEqual(a2h), "HKDF produces distinct directional keys");
+
+                var hostEp = PilEndToEndEndpoint.CreateForHost(h2a, a2h);
+                var addInEp = PilEndToEndEndpoint.CreateForAddIn(h2a, a2h);
+
+                // Host-signed outbound frame -> AddIn verifies (accepts); Host itself receiving it as inbound from AddIn must FAIL MAC.
+                PilProtectedFrame hostFrame = hostEp.CreateProtectedFrame(PilMessageTypes.PilGetCadStatus, Guid.NewGuid().ToString("N"), NewLowerGuid(), "{\"OperationId\":\"" + NewLowerGuid() + "\",\"IncludeActiveDocument\":true}");
+                Check(addInEp.VerifyInboundFrame(hostFrame).Accepted, "AddIn accepts Host->AddIn frame signed with K_HostToAddIn");
+
+                PilEndToEndEndpoint freshHostReceiver = PilEndToEndEndpoint.CreateForHost(h2a, a2h);
+                PilInboundVerificationResult reflected = freshHostReceiver.VerifyInboundFrame(hostFrame);
+                Check(!reflected.Accepted && reflected.ErrorCode == PilErrorCodes.AuthFailed && freshHostReceiver.LastReceivedSequence == 0,
+                    "Host-signed frame rejected on Host inbound (wrong directional key/direction), counter untouched");
+
+                // AddIn-signed frame accepted by fresh Host receive side (fresh key pair, empty counters)
+                PilProtectedFrame addInFrame = addInEp.CreateProtectedFrame(PilMessageTypes.AdapterConnectionState, Guid.NewGuid().ToString("N"), null, "{}");
+                Check(freshHostReceiver.VerifyInboundFrame(addInFrame).Accepted, "AddIn->Host signed with K_AddInToHost accepted by Host receive key");
+            });
+
+            // 5, 6, 10. Tampering payload/headers and bad MAC do NOT change counter and are rejected (Bridge tamper hooks too).
+            RunTest("5, 6, 10. MAC rejects any payload/header tampering and wrong MAC without advancing sequence counter", () =>
+            {
+                string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                byte[] secret = PilTestSecretFixture.GenerateRandomSecret32();
+                string aid = NewLowerGuid(), iid = NewLowerGuid();
+                byte[] h2a, a2h;
+                DerivePairForTest(out h2a, out a2h, secret, cn, sn, aid, iid);
+
+                string reqId = Guid.NewGuid().ToString("N");
+                string opId = NewLowerGuid();
+                string payload = "{\"Status\":\"ok\",\"Nested\":\"a\\\"b\"}";
+
+                PilProtectedFrame baseline = MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 3, PilMessageTypes.AdapterConnectionState, reqId, opId, payload);
+
+                Func<PilProtectedFrame, PilProtectedFrame>[] tampers =
+                {
+                    f => { f.Payload = f.Payload + " "; return f; },
+                    f => { f.Payload = "{\"Status\":\"evil\"}"; return f; },
+                    f => { f.MessageType = PilMessageTypes.PilError; return f; },             // type change
+                    f => { f.MessageId = Guid.NewGuid().ToString("D"); return f; },           // message id change
+                    f => { f.RequestId = Guid.NewGuid().ToString("N"); return f; },           // request id change
+                    f => { f.OperationId = NewLowerGuid(); return f; },                       // operation id change
+                    f => { f.OperationId = null; return f; },                                 // null vs non-null change
+                    f => { f.Direction = PilEndToEndDirections.HostToAddIn; return f; },      // direction flip (MAC breaks under wrong key)
+                    f => { f.Sequence = f.Sequence + 1; return f; },                         // sequence tamper (must also fail MAC!)
+                    f => { f.Mac = PilCryptoPrimitives.EncodeBase64Url(PilTestSecretFixture.GenerateRandomSecret32()); return f; } // invalid MAC random 32B
+                };
+
+                foreach (var tamper in tampers)
+                {
+                    var receiver = PilEndToEndEndpoint.CreateForHost(h2a, a2h);
+                    // Advance baseline receiver to sequence 2 with good frames 1 and 2 first
+                    Check(receiver.VerifyInboundFrame(MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 1, PilMessageTypes.AdapterConnectionState, reqId, null, payload)).Accepted, "Baseline seq1 accepted");
+                    Check(receiver.VerifyInboundFrame(MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 2, PilMessageTypes.AdapterConnectionState, reqId, null, payload)).Accepted, "Baseline seq2 accepted");
+
+                    // Clone baseline and tamper
+                    byte[] cloneBytes = PilProtectedFrameCodec.Encode(baseline);
+                    PilProtectedFrame tampered = tamper(PilProtectedFrameCodec.Decode(cloneBytes));
+                    PilInboundVerificationResult bad = receiver.VerifyInboundFrame(tampered);
+                    Check(!bad.Accepted && bad.ErrorCode == PilErrorCodes.AuthFailed, "Tampered field rejected by MAC (AuthFailed) — counter not touched");
+                    Check(receiver.LastReceivedSequence == 2, "LastReceivedSequence remains 2 after bad MAC");
+
+                    // Crucial proof counter was NOT consumed: legitimate sequence 3 with GOOD MAC is still accepted!
+                    PilProtectedFrame valid3 = MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 3, PilMessageTypes.AdapterConnectionState, reqId, opId, payload);
+                    Check(receiver.VerifyInboundFrame(valid3).Accepted && receiver.LastReceivedSequence == 3, "Valid sequence 3 accepted after rejected bad-MAC sequence 3 (counter was never incremented)");
+                }
+
+                // Bridge-level tamper on real chain: malicious relay modifies Payload of AddIn->Host protected frame in transit -> Host rejects with AuthFailed and terminates session.
+                using (var chain = E2EChainContext.Open())
+                {
+                    chain.Handshake();
+                    chain.RegisterReady();
+                    chain.Bridge.AdversarialMutateAddInToHost = rawBytes =>
+                    {
+                        var f = PilProtectedFrameCodec.Decode(rawBytes);
+                        f.MessageType = PilMessageTypes.PilError; // tamper authenticated header in transit at Bridge
+                        return PilProtectedFrameCodec.Encode(f);   // MAC is now invalid
+                    };
+                    // AddIn sends a normal signed protected frame; Bridge mutates it on the fly
+                    chain.AddIn.SendProtectedDto(PilMessageTypes.PilLinkEvent, Guid.NewGuid().ToString("N"),
+                        new PilLinkEventPayload { EventKind = "LinkClosing", WhichLink = "HostBridge", TimestampUtc = DateTime.UtcNow.ToString("O") });
+
+                    bool hostTerminated = WaitUntil(() => chain.HostServer.LastSession != null && chain.HostServer.LastSession.IsTerminated, 5000);
+                    Check(hostTerminated, "Host session terminated after Bridge tampered with protected message");
+                    Check(chain.HostServer.LastSession.LastErrorCode == PilErrorCodes.AuthFailed && chain.HostServer.LastSession.SessionState == PilConnectionStates.Disconnected
+                        && chain.HostServer.LastSession.LastDispatchedMessageType != PilMessageTypes.PilError,
+                        "Host rejected tampered frame with AuthFailed (no dispatch, session Disconnected)");
+                }
+
+                // Reverse direction Bridge tamper Host -> AddIn: AddIn endpoint rejects tampered RequestId by MAC without counter advance.
+                Task<PilSessionCommandResult> hostCmdTask;
+                using (var chain = E2EChainContext.Open())
+                {
+                    chain.Handshake();
+                    chain.RegisterReady();
+                    long seqBefore = chain.AddIn.Endpoint.LastReceivedSequence; // == 1 from registration result
+                    chain.Bridge.AdversarialMutateHostToAddIn = rawBytes =>
+                    {
+                        var f = PilProtectedFrameCodec.Decode(rawBytes);
+                        f.RequestId = Guid.NewGuid().ToString("N"); // tamper header field in transit
+                        return PilProtectedFrameCodec.Encode(f);
+                    };
+                    hostCmdTask = chain.HostServer.LastSession.PingBridgeAsync("tampered-ping", CancellationToken.None);
+                    PilProtectedFrame frame;
+                    var vr = chain.AddIn.ReadVerifiedInbound(5000, out frame);
+                    Check(!vr.Accepted && vr.ErrorCode == PilErrorCodes.AuthFailed, "Bridge-tampered Host->AddIn frame rejected at AddIn with MAC failure (AuthFailed)");
+                    Check(chain.AddIn.Endpoint.LastReceivedSequence == seqBefore, "AddIn sequence counter unchanged after Bridge-tampered Host->AddIn frame");
+                }
+                Task finishedTamperTask = Task.WhenAny(hostCmdTask, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult();
+                Check(ReferenceEquals(finishedTamperTask, hostCmdTask) && hostCmdTask.Result.Status == PilOperationStatuses.Interrupted,
+                    "In-flight tampered operation terminated as Interrupted after link close without retry");
+            });
+
+            // 7, 8, 9. Replay (repeated sequence) and smaller sequence rejected even with VALID MAC; skips allowed; counters independent.
+            RunTest("7, 8, 9. Valid-MAC repeated or smaller sequence rejected before dispatch; skips allowed; counters independent", () =>
+            {
+                string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                byte[] secret = PilTestSecretFixture.GenerateRandomSecret32();
+                byte[] h2a, a2h;
+                DerivePairForTest(out h2a, out a2h, secret, cn, sn, NewLowerGuid(), NewLowerGuid());
+
+                var hostRecv = PilEndToEndEndpoint.CreateForHost(h2a, a2h);
+                string req = Guid.NewGuid().ToString("N");
+                string body = "{\"k\":1}";
+
+                // seq 1 accepted
+                var s1 = MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 1, PilMessageTypes.AdapterConnectionState, req, null, body);
+                Check(hostRecv.VerifyInboundFrame(s1).Accepted, "seq 1 accepted");
+
+                // REPLAY exact same frame (same sequence 1, VALID MAC) -> rejected, counter stays 1
+                var replayRes = hostRecv.VerifyInboundFrame(s1);
+                Check(!replayRes.Accepted && replayRes.ErrorCode == PilIntegrationErrorCodes.StaleSequence, "Repeated sequence 1 with valid MAC rejected with StaleSequence");
+                Check(hostRecv.LastReceivedSequence == 1, "Counter unchanged after replay attempt");
+
+                // Skips allowed (not contiguous requirement): jump from 1 to 7 -> accepted!
+                Check(hostRecv.VerifyInboundFrame(MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 7, PilMessageTypes.AdapterConnectionState, req, null, body)).Accepted, "Non-contiguous jump sequence 1 -> 7 accepted (no contiguous requirement)");
+
+                // Smaller sequence 4 (< 7) with VALID recomputed MAC -> rejected by sequence guard, counter stays 7
+                var smallerRes = hostRecv.VerifyInboundFrame(MakeSignedFrame(a2h, PilEndToEndDirections.AddInToHost, 4, PilMessageTypes.AdapterConnectionState, req, null, body));
+                Check(!smallerRes.Accepted && smallerRes.ErrorCode == PilIntegrationErrorCodes.StaleSequence && hostRecv.LastReceivedSequence == 7,
+                    "Smaller sequence 4 after 7 rejected with StaleSequence even with valid MAC");
+
+                // Independent counters in opposite direction: fresh pair of endpoints exchange asymmetric traffic
+                var hostEp = PilEndToEndEndpoint.CreateForHost(h2a, a2h);
+                var addInEp = PilEndToEndEndpoint.CreateForAddIn(h2a, a2h);
+                string f1 = PilEndToEndEndpoint.SerializeInnerDto(new PilPingRequestPayload { Message = "h1" });
+                // Host sends 1 frame, AddIn verifies and sends 2 frames of its own -> AddIn outbound sequence independent of Host's
+                PilProtectedFrame hOut1 = hostEp.CreateProtectedFrame(PilMessageTypes.PilPing, req, null, f1);
+                Check(hOut1.Sequence == 1 && addInEp.VerifyInboundFrame(hOut1).Accepted, "Host outbound #1 seq=1 verified on AddIn");
+                PilProtectedFrame aOut1 = addInEp.CreateProtectedFrame(PilMessageTypes.PilPingResponse, req, null, "{\"Echo\":\"1\",\"ResponderRole\":\"AddIn\",\"RespondedUtc\":\"t\"}");
+                PilProtectedFrame aOut2 = addInEp.CreateProtectedFrame(PilMessageTypes.PilPingResponse, req, null, "{\"Echo\":\"2\",\"ResponderRole\":\"AddIn\",\"RespondedUtc\":\"t\"}");
+                Check(aOut1.Sequence == 1 && aOut2.Sequence == 2, "AddIn outbound counter starts at 1 and is independent of received Host sequence");
+                Check(hostEp.VerifyInboundFrame(aOut1).Accepted && hostEp.VerifyInboundFrame(aOut2).Accepted, "Host verifies two AddIn->Host sequences 1,2 in order");
+
+                // Real session path: replay signed frame on live session closes session with StaleSequence before any dispatch side effect.
+                using (var chain = E2EChainContext.Open())
+                {
+                    chain.Handshake();
+                    chain.RegisterReady();
+                    byte[] sessionAddInKey, dummyH2a;
+                    DerivePairForTest(out dummyH2a, out sessionAddInKey, chain.SharedSecret, chain.AddIn.LastClientNonce, chain.AddIn.LastServerNonce, chain.AdapterId, chain.InstanceId);
+
+                    // Build a protected inner AdapterConnectionState frame with seq = current AddIn outbound + 5 (valid MAC via helper using derived key + exact outer fields)
+                    long nextSeq = chain.AddIn.Endpoint.LastSentSequence + 5; // gap forward allowed
+                    string json = "{\"AdapterId\":\"" + chain.AdapterId + "\",\"AdapterInstanceId\":\"" + chain.InstanceId + "\",\"HostLinkState\":\"Ready\",\"AddInLinkState\":\"Ready\",\"OverallState\":\"Ready\",\"TimestampUtc\":\"" + DateTime.UtcNow.ToString("O") + "\"}";
+                    var f = MakeSignedFrame(sessionAddInKey, PilEndToEndDirections.AddInToHost, nextSeq, PilMessageTypes.AdapterConnectionState, Guid.NewGuid().ToString("N"), null, json);
+                    chain.AddIn.SendProtectedFrameObject(f);
+                    Check(WaitUntil(() => chain.HostServer.LastSession != null && chain.HostServer.LastSession.LastDispatchedMessageType == PilMessageTypes.AdapterConnectionState, 3000),
+                        "Valid higher sequence frame dispatched after MAC+sequence passed");
+
+                    // Deliver a lower sequence signed frame (nextSeq - 1) with valid MAC through Bridge -> Host session closes with StaleSequence
+                    long lowerSeq = nextSeq - 1;
+                    var fLower = MakeSignedFrame(sessionAddInKey, PilEndToEndDirections.AddInToHost, lowerSeq, PilMessageTypes.AdapterConnectionState, Guid.NewGuid().ToString("N"), null, json);
+                    chain.AddIn.SendProtectedFrameObject(fLower);
+                    Check(WaitUntil(() => chain.HostServer.LastSession.IsTerminated, 5000), "Host session terminated on replay/lower sequence frame from pipe");
+                    Check(chain.HostServer.LastSession.LastErrorCode == PilIntegrationErrorCodes.StaleSequence && chain.HostServer.LastSession.SessionState == PilConnectionStates.Disconnected,
+                        "Host session LastErrorCode == StaleSequence and terminal Disconnected");
+                }
+            });
+
+            // 11. Sequence counter overflow/exhaustion -> session terminates with refusal, overflow never happens.
+            RunTest("11. Sequence overflow / exhaustion refuses further messages and terminates session", () =>
+            {
+                // Guard unit behavior at boundary long.MaxValue
+                var g = new PilSessionSequenceGuard("Outbound");
+                SetPrivateField(g, "_nextOutboundSequence", long.MaxValue - 1);
+                long sLast;
+                Check(g.TryNextOutbound(out sLast) && sLast == long.MaxValue, "Sequence long.MaxValue emitted once");
+                long sOver;
+                Check(!g.TryNextOutbound(out sOver) && sOver == 0 && g.IsOutboundExhausted, "Next outbound sequence overflows: TryNextOutbound returns false without overflow");
+
+                var gIn = new PilSessionSequenceGuard("Inbound");
+                Check(gIn.TryAcceptInbound(long.MaxValue), "Inbound long.MaxValue accepted once and marks exhausted");
+                Check(!gIn.TryAcceptInbound(1) && !gIn.TryAcceptInbound(long.MinValue) && gIn.IsInboundExhausted, "Inbound exhausted guard rejects further sequences");
+
+                // Real session outbound exhaustion via endpoint internal send guard seeded at long.MaxValue: next command terminates session with refusal.
+                using (var chain = E2EChainContext.Open())
+                {
+                    chain.Handshake();
+                    chain.RegisterReady();
+                    PilBridgeSession hostSession = chain.HostServer.LastSession;
+                    Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Ready, 2000), "Session Ready before exhaustion seed");
+
+                    // Reflect private endpoint _endToEnd -> _sendGuard -> set _nextOutboundSequence = long.MaxValue (at limit)
+                    object e2e = GetPrivateField(hostSession, "_endToEnd");
+                    object sendGuard = GetPrivateField(e2e, "_sendGuard");
+                    SetPrivateField(sendGuard, "_nextOutboundSequence", long.MaxValue);
+
+                    int dispatchBefore = hostSession.CommandDispatchCount;
+                    PilSessionCommandResult res = hostSession.GetCadStatusAsync(true, CancellationToken.None).GetAwaiter().GetResult();
+                    Check(res.ErrorCode == PilIntegrationErrorCodes.SequenceExhausted, "Command refused with SequenceExhausted on counter limit");
+                    Check(hostSession.CommandDispatchCount == dispatchBefore, "No command frame dispatched on overflow refusal");
+                    Check(hostSession.SessionState == PilConnectionStates.Disconnected && hostSession.LastErrorCode == PilIntegrationErrorCodes.SequenceExhausted, "Session terminated with refusal state Disconnected and LastErrorCode SequenceExhausted");
+                }
+            });
+
+            // 12. Bridge cannot obtain secret or keys (structural + behavioral) and cannot forge frames.
+            RunTest("12. Bridge component receives only pipe names, has no secret/key fields and cannot forge protected messages", () =>
+            {
+                Type bridgeType = typeof(OpaqueBridgePipeProxy);
+                foreach (ConstructorInfo ctor in bridgeType.GetConstructors())
+                    foreach (ParameterInfo p in ctor.GetParameters())
+                        Check(p.ParameterType == typeof(string), "Bridge ctor parameter is pipe name string only (no secrets/keys passed): " + p.Name);
+
+                foreach (FieldInfo f in bridgeType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    Check(f.FieldType != typeof(byte[]) && f.FieldType != typeof(byte[][]), "Bridge has no byte[] secret/key field: " + f.Name);
+                    Check(f.FieldType != typeof(IAdapterSecretStore) && f.FieldType != typeof(PilEndToEndEndpoint) && f.FieldType != typeof(PilDirectionalKeyPair),
+                        "Bridge has no secret store, endpoint or key pair reference: " + f.Name);
+                }
+
+                // PilProtectedFrame wire fields contain only MAC tag, never a key field
+                foreach (PropertyInfo p in typeof(PilProtectedFrame).GetProperties())
+                    Check(p.Name.IndexOf("Key", StringComparison.OrdinalIgnoreCase) < 0 && p.Name.IndexOf("Secret", StringComparison.OrdinalIgnoreCase) < 0, "Wire frame exposes no key/secret property: " + p.Name);
+
+                // Behavioral: Bridge injects a forged frame (random MAC) from its pipe position -> AddIn rejects via MAC check, counter unchanged
+                byte[] h2a, a2h;
+                string cn = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                DerivePairForTest(out h2a, out a2h, PilTestSecretFixture.GenerateRandomSecret32(), cn, sn, NewLowerGuid(), NewLowerGuid());
+                var addInVerifier = PilEndToEndEndpoint.CreateForAddIn(h2a, a2h);
+                var forged = MakeSignedFrame(a2h, PilEndToEndDirections.HostToAddIn, 1, PilMessageTypes.PilPing, Guid.NewGuid().ToString("N"), null, "{\"Message\":\"forged-by-bridge\"}");
+                forged.Mac = PilCryptoPrimitives.EncodeBase64Url(new byte[32]); // garbage MAC
+                var res = addInVerifier.VerifyInboundFrame(forged);
+                Check(!res.Accepted && addInVerifier.LastReceivedSequence == 0, "Forged frame from Bridge with invalid MAC rejected and sequence stays 0");
+            });
+
+            // 13, 14. UI IPC unchanged (contract codec intact) and link cut mid-E2E session terminates session cleanly with Interrupted.
+            RunTest("13, 14. UI IPC codec unchanged; Bridge link cut during protected in-flight message -> Interrupted and clean closure", () =>
+            {
+                // UI IPC contract round-trip unaffected (Contracts serialization untouched)
+                var uiEnv = IpcMessageCodec.Create(IpcMessageTypes.PingRequest, Guid.NewGuid().ToString("N"), new PingRequestPayload { Message = "ui-ipc-check" });
+                var uiDecoded = IpcMessageCodec.GetPayload<PingRequestPayload>(IpcMessageCodec.DecodeEnvelope(IpcMessageCodec.Encode(uiEnv)));
+                Check(uiDecoded.Message == "ui-ipc-check" && uiEnv.ProtocolVersion == IpcDefaults.ProtocolVersion, "UI IpcMessageCodec PingRequest round-trip unaffected");
+
+                using (var chain = E2EChainContext.Open())
+                {
+                    chain.Handshake();
+                    chain.RegisterReady();
+                    PilBridgeSession hostSession = chain.HostServer.LastSession;
+                    Check(WaitUntil(() => hostSession != null && hostSession.SessionState == PilConnectionStates.Ready, 2000), "E2E session Ready");
+
+                    var pendingTask = hostSession.GetCadStatusAsync(true, CancellationToken.None);
+                    // Read command at AddIn side (verified protected frame) but DO NOT answer — cut Bridge link
+                    string err;
+                    IpcEnvelope gotCmd = chain.AddIn.ReadVerifiedInnerEnvelope(5000, out err);
+                    Check(gotCmd != null && gotCmd.MessageType == PilMessageTypes.PilGetCadStatus, "Protected command reached AddIn through Bridge");
+
+                    chain.Bridge.CutBothLinks(); // simulate physical link failure between Host and AddIn (Bridge dies)
+
+                    Task finished = Task.WhenAny(pendingTask, Task.Delay(TimeSpan.FromSeconds(6))).GetAwaiter().GetResult();
+                    Check(ReferenceEquals(finished, pendingTask), "In-flight Host operation completes promptly after Bridge link cut (no hang)");
+                    var outcome = pendingTask.GetAwaiter().GetResult();
+                    Check(outcome.Status == PilOperationStatuses.Interrupted, "In-flight E2E operation interrupted on link cut (no retry)");
+                    Check(WaitUntil(() => hostSession.IsTerminated && hostSession.SessionState == PilConnectionStates.Disconnected, 3000), "Host session terminal Disconnected after Bridge link cut");
+
+                    // AddIn side also observes link loss (pipe EOF/broken) when reading further frames
+                    bool addInSawClose = false;
+                    try
+                    {
+                        string e2;
+                        IpcEnvelope after = chain.AddIn.ReadVerifiedInnerEnvelope(3000, out e2);
+                        addInSawClose = after == null || e2 == "Eof";
+                    }
+                    catch (Exception) { addInSawClose = true; }
+                    Check(addInSawClose, "AddIn side detects link closure after Bridge cut");
+                }
+
+                // Fresh session with SAME shared secret derives DIFFERENT keys because nonces are fresh (no cross-session key reuse)
+                string cn1 = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn1 = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                string cn2 = PilCryptoPrimitives.GenerateBase64UrlRandom32(), sn2 = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                byte[] secret = PilTestSecretFixture.GenerateRandomSecret32(), h1, a1, h2, a2;
+                DerivePairForTest(out h1, out a1, secret, cn1, sn1, NewLowerGuid(), NewLowerGuid());
+                DerivePairForTest(out h2, out a2, secret, cn2, sn2, NewLowerGuid(), NewLowerGuid());
+                Check(!h1.SequenceEqual(h2) && !a1.SequenceEqual(a2), "New session nonces produce fresh independent directional keys under same Adapter secret");
             });
         }
 

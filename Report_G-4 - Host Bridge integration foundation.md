@@ -1,5 +1,9 @@
 # Report G-4 — Host Bridge integration foundation
 
+> **ВАЖНО (обновление после корректировки G-4 — E2E authentication и replay protection):**
+> Разделы 1–13 ниже описывают **первоначальную базовую версию G-4** (закоммичена пользователем в `3249eed G-4`) и сохранены как историческая база. В криптографии и пост-handshake обмене этой версии были выявлены серьёзные дефекты (неиспользование общего секрета в HKDF, отсутствие HMAC/sequence на рабочих сообщениях и роль pipe-клиента с секретом вместо прозрачного Bridge).
+> **Актуальная, проверенная и действующая архитектура после корректировки описана в разделе «Дополнение A» в конце этого файла.** При расхождении формулировок разделов 1–13 с «Дополнением A» приоритет имеет «Дополнение A» и фактический текущий код.
+
 ## 1. Исходное состояние ветки и HEAD (§12)
 
 - **Рабочая директория / корень локального репозитория:** `C:/Users/v.belov/source_work/SwPilot/work`
@@ -272,3 +276,248 @@ Simulated AddIn (изолированный тестовый двойник в �
 ```
 
 **Остановка:** работа остановлена после выполнения G-4 и отчёта. G-5, G-6, G-7, реальное Pairing, Windows Credential Manager, SOLIDWORKS и COM **не начинаются**. Ожидаю проверки и приёмки отчёта пользователем.
+
+---
+
+# Дополнение A. Корректировка G-4 — end-to-end аутентификация Host ↔ AddIn и replay protection
+
+**Дата корректировки:** 28.12.2026.
+**Ветка:** `main`.
+**Локальный `HEAD` на старте корректировки и на завершение:** `3249eed25ef7692418e462a2aeff9a6921ed59d2` (`3249eed G-4` — первая версия G-4 закоммичена пользователем). Рабочее дерево на старте было чистым. Коммитов, `git add`, GitHub/remote операций в задаче корректировки **не выполнялось**.
+**Переиспользованная база:** каркас первой версии G-4 (`PilBridgeServer`, `BridgeProcessController`, автомат сессии, проверка доверия через `IAdapterRegistryRepository`, `Program.cs` хоста) сохранён как исходная база и **не переписывался целиком**.
+
+## A.1. Какие дефекты обнаружены в первоначальной реализации (§9.1)
+
+При проверке по новым требованиям §1–§4 задания подтверждены следующие реальные дефекты первой версии G-4:
+
+1. **Критический дефект HKDF `DeriveSessionKey` — общий секрет не участвовал в выводе ключа.** В `PilCryptoPrimitives.DeriveSessionKey` (старые строки 154–164) формировался массив `ikm` из конкатенации только `ClientNonce` и `ServerNonce` (оба — публичные значения на проводе), после чего вычислялось `HMACSHA256(key = serverNonce32).ComputeHash(ikm)` — ключ HMAC тоже был публичным `ServerNonce`! Параметр `sharedSecret` проходил лишь проверку длины и **нигде в вычислении не использовался**. Следовательно, любой, кто видел handshake на проводе, мог вычислить точно такой же «сессионный ключ» без знания Adapter secret.
+2. **Выведенные ключи вообще не применялись к рабочим сообщениям.** `DeriveSessionKey` вызывался только в unit-тесте группы 17 и нигде в `PilBridgeSession`. Все сообщения после `PilAuthResult` (`AdapterRegistration`, `PilPing`, `PilGetCadStatus` и ответы) передавались **открытым `IpcEnvelope` без HMAC и без sequence number** — их мог безнаказанно изменить, подделать или переиграть транспортный посредник.
+3. **Handshake proofs вычислялись напрямую по постоянному общему секрету, без производных ключей направлений и без явного контекста/ролей в нужной форме.** HMAC handshake брался по самому постоянному `sharedSecret` (а не по направленным производным ключам), в контексте не было явного раздельного role-label участников (`Host` vs `AddIn`) и явного идентификатора контекста handshake (было только непустое `label` + `MessageType` + `IDs` + nonce). Не было двух независимых ключей `K_HostToAddIn` / `K_AddInToHost` с domain separation.
+4. **Роль конечного AddIn фактически смешивалась с pipe-клиентом T1 (транспортным Bridge).** В первой версии клиент плеча Named Pipe T1 сам вычислял `ClientProof` и знал тестовый секрет — то есть транспортное звено (Bridge/присоединившийся клиент) располагало ключом/секретом, а сквозного разделения «непрозрачный Bridge посредник ↔ конечный AddIn, владеющий общим секретом» на проводе не было.
+5. **`PilSessionSequenceGuard` не был подключён к реальному пути обработки сообщений.** Класс существовал и проверялся только unit-тестом; в `PilBridgeSession` он не вызывался ни при приёме, ни при отправке кадров, поэтому проверка «MAC → атомарная проверка sequence → dispatch» на канале отсутствовала, а отказ при переполнении счётчика не завершал сеанс.
+
+## A.2. Схема Host ↔ AddIn и почему Bridge не имеет доступа к ключам (§9.2)
+
+Соблюдены архитектурные решения §1 задания (Bridge не получает секрет/производные ключи и не выполняет HMAC; аутентификация сквозная Host ↔ AddIn; Bridge — непрозрачный посредник; Named Pipe + ACL/CurrentUserOnly — лишь отдельная локальная граница транспорта, не заменяющая E2E):
+
+```text
+Host (PilBridgeSession, сторона Host)                  Тестовый конечный узел (Simulated AddIn, сторона AddIn)
+  │ владеет IAdapterSecretStore (in-memory фейк)           │ владеет тестовым sharedSecret (32B) в памяти теста
+  │                                                        │
+  │  1) PilHello (AddIn nonce, IDs, контекст)  ───────────────────────────────►
+  │  2) PilChallenge (ServerNonce + ServerProof HMAC по sharedSecret) ◄───────
+  │  3) PilAuthResponse (ClientProof HMAC по sharedSecret) ───────────────────►
+  │  4) PilAuthResult (после проверки trust/Revoked) ◄────────────────────────
+  │     Оба выводят независимые ключи HKDF-SHA256(sharedSecret = IKM, salt = SHA256(CN||SN)):
+  │       K_HostToAddIn  и  K_AddInToHost  (разные info-метки, версия и ID в info)
+  │                                                        │
+  │     Далее КАЖДЫЙ рабочий кадр — PilProtectedFrame (HMAC + Sequence):
+  │     Host → K_HostToAddIn подпись / seq H2A (1,2,...)     AddIn: проверяет K_HostToAddIn, принимает seq, проверяет защиту перед dispatch
+  │     AddIn → K_AddInToHost подпись / seq A2H (1,2,...)    Host: проверяет K_AddInToHost, принимает seq, проверяет перед dispatch
+  │                                                        ▲
+  └─ Named Pipe T1 (SolidPilot.Test.Bridge.<guid>) ────────┤
+                                                           ▼
+                                  НЕПРОЗРАЧНЫЙ OpaqueBridgePipeProxy (тестовый Bridge-посредник)
+                                    • Named Pipe клиент к Host (T1) + Named Pipe сервер к AddIn (T2-тест)
+                                    • перекачивает КАДРЫ КАК СЫРЫЕ byte[] (IpcFraming ReadFrame → WriteFrame)
+                                    • не десериализует, не меняет байты (при обычной работе), не имеет secret store,
+                                      не имеет byte[] полей ключа/секрета, не содержит кода HMAC/HKDF
+                                  ▲
+                                  └─ Named Pipe AddIn-тест (SolidPilot.Test.AddIn.<guid>)
+```
+
+**Физическая проверка в тестах:**
+- В новой группе 22 тесты работают через **реальную двух-пайповую цепочку** `Host Pipe ↔ Непрозрачный Bridge-ретранслятор ↔ AddIn Pipe` внутри изолированного контура с GUID-именами `SolidPilot.Test.*`. `OpaqueBridgePipeProxy` перекачивает исключительно `byte[]` длина-префиксированных кадров без их разбора — и для handshake, и для `PilProtectedFrame`.
+- Рукопожатие и рабочие сообщения обрабатываются конечными узлами: Host-сторона в `PilBridgeSession` и AddIn-сторона в `SimulatedE2EClient` через общий класс `PilEndToEndEndpoint` (один и тот же production-код проверки/формирования MAC и sequence используется обеими сторонами).
+- `PilBridgeSession` после handshake **физически не принимает открытые `IpcEnvelope`** — кадры после handshake декодируются только через `PilProtectedFrameCodec` и проходят `PilEndToEndEndpoint.VerifyInboundFrame`. Отправка после handshake в одной точке `SendEnvelopeAsync` оборачивается в `PilProtectedFrame`. Открытый текст, отправленный в обход MAC после handshake, закрывает сессию отказом (`UnprotectedPostAuthFrame`).
+
+**Почему Bridge не имеет доступа к секретам и производным ключам (проверено):**
+- `PilProtectedFrame` содержит только поля: `Version`, `Direction`, `Sequence`, `MessageType`, `MessageId`, `RequestId`, `OperationId?`, `Payload` и `Mac` — ни одного поля ключа или секрета (`HMAC` — это необратимая подпись, а не ключ).
+- `PilEndToEndEndpoint` хранит `_sendKey` и `_receiveKey` в **`private readonly byte[]`** полях и **не предоставляет ни одного публичного свойства/метода, возвращающего ключи** (есть только числовые счётчики `LastReceivedSequence`/`LastSentSequence` и направления).
+- Тестовый Bridge `OpaqueBridgePipeProxy` в конструкторе принимает **только две строки имён pipe** — ему физически не передаются ни секрет, ни ключи, ни `IAdapterSecretStore`. Рефлексионный тест проверяет отсутствие у него полей типа `byte[]`, `IAdapterSecretStore`, `PilEndToEndEndpoint` и `PilDirectionalKeyPair`. Производственные `PilBridgeServer` и `PilBridgeSession` также не принимают и не хранят секрет Bridge'у (секрет читает только Host-сторона `PilHandshakeService` из своего `IAdapterSecretStore` для проверки HMAC и HKDF).
+- **Важное уточнение про MAC и конфиденциальность (честное ограничение):** `Payload` внутри `PilProtectedFrame` передаётся в открытом JSON и защищён **только на подлинность/целостность и от повтора (HMAC), а НЕ зашифрован**. Непрозрачный посредник не может изменить или подделать содержимое без разрыва MAC, но если он намеренно прочитает байты кадра, он увидит текст `Payload`. Симметричное шифрование в задаче не запрашивалось и не вводилось (см. A.6/A.7).
+
+## A.3. HKDF, HMAC и sequence protection (§9.3)
+
+### A.3.1. Исправленный HKDF-SHA256 (RFC 5869) — общий секрет как IKM
+Метод `DeriveDirectionalSessionKeys(byte[] sharedSecret, byte[] clientNonce32, byte[] serverNonce32, string adapterId, string adapterInstanceId, out byte[] hostToAddInKey, out byte[] addInToHostKey)` заменил ошибочный `DeriveSessionKey`:
+1. Валидация: `sharedSecret` ровно 32 байта (не `null`), оба nonce ровно по 32 байта, непустые `adapterId`/`adapterInstanceId`.
+2. **Salt** = `SHA256(ClientNonce || ServerNonce)` (32 байта — nonce идут в соль/контекст, а не вместо секрета).
+3. **IKM** = **`sharedSecret`** (сам общий Adapter secret!). **HKDF-Extract**:
+   `PRK = HMAC-SHA256(key = salt, data = sharedSecret)` — ключ HMAC здесь соль, а секретные данные входа — общий секрет (строгое соответствие терминологии RFC 5869 и §3.1).
+4. **HKDF-Expand** до 32 байт (блок `T(1) = HMAC-SHA256(PRK, info || 0x01)`) с раздельным бинарным `info` для каждого направления (поля строк с 4-байтной длиной LE + версия протокола `int32` LE):
+   - `info_HostToAddIn` = домен `"SolidPilot.PIL.E2E.DirectionalKey.v1"` + метка направления **`"K_HostToAddIn"`** + `PilProtocol.ProtocolVersion` + `AdapterId` + `AdapterInstanceId`;
+   - `info_AddInToHost` = тот же домен + метка **`"K_AddInToHost"`** + версия протокола + те же идентификаторы.
+   Разделение по направлению (`K_HostToAddIn` ≠ `K_AddInToHost`), протоколу (домен + версия) и участникам (`AdapterId` + `AdapterInstanceId`) + свежим nonces (соль). Дополнительно код делает защитную проверку `FixedTimeEquals(hostToAddInKey, addInToHostKey)` (при совпадении выбросил бы ошибку — в тестах всегда различны).
+   - Как Host, так и AddIn вызывают одну и ту же функцию с одним и тем же секретом и nonces из handshake и получают **побитово одинаковые** два ключа, но распределяют их по ролям с противоположным порядком:
+     - Host (`PilEndToEndEndpoint.CreateForHost`): `_sendKey = K_HostToAddIn`, `_receiveKey = K_AddInToHost`;
+     - AddIn (`PilEndToEndEndpoint.CreateForAddIn`): `_sendKey = K_AddInToHost`, `_receiveKey = K_HostToAddIn`.
+
+### A.3.2. Handshake proofs (HMAC-SHA256) — взаимное доказательство владения секретом и привязка к сессии
+- Для handshake по-прежнему используется HMAC-SHA256 по общему секрету (32 байта Base64URL без padding), но с усиленным входом: в бинарный поток (строки с длиной `int32` LE, версия `int32` LE, сырые 32-байтные nonces) входят:
+  - домен `"SolidPilot.PIL.E2E.Handshake.HMAC.v1"`;
+  - **роль участника** (`roleLabel` — жёстко прошитая в методе-обёртке `"AddIn"` для `ComputeClientProofBase64Url` и `"Host"` для `ComputeServerProofBase64Url` — вызывающий не может подменить роль параметром);
+  - **назначение** (`purposeLabel` — `"ClientProof"` или `"ServerProof"`);
+  - **тип сообщения** (`PilAuthResponse` или `PilChallenge`);
+  - **версия протокола** (`PilProtocol.ProtocolVersion` = 1);
+  - **контекст handshake** (`handshakeContextId` — `RequestId` исходного конверта `PilHello` этой конкретной сессии handshake, обязателен непустым);
+  - идентификаторы `AdapterId`, `AdapterInstanceId`, `BridgeInstanceId`;
+  - сырые 32 байта `ClientNonce` и сырые 32 байта `ServerNonce`.
+- Проверка на сторонах сравнением в постоянное время (`CryptographicOperations.FixedTimeEquals`). Один и тот же proof нельзя переиспользовать для другой роли (`Host`/`AddIn` и `purposeLabel`/`messageType` различаются), другого направления (после handshake для рабочих кадров ключи разные и симметричный обмен направлениями проверяется отдельно), другого сеанса (другие nonces и другой `handshakeContextId`). При сравнении proof вычисляется в строке Base64URL, декодируется обратно в канонические 32 байта и сравнивается байтами через `FixedTimeEquals`.
+- `PairingGrant` на проводе по-прежнему всегда отклоняется (`PairingGrantInvalid`), проверка доверия `Revoked`/отсутствующего адаптера и Fail-Closed при недоступной SQLite выполняются до `Authenticated` — все эти границы из первой версии G-4 сохранены и проходят регрессионные тесты.
+
+### A.3.3. HMAC рабочих сообщений (`PilProtectedFrame`) и каноническое покрытие MAC
+- После успешного handshake **каждое** рабочее сообщение (включая `AdapterRegistration`/`AdapterRegistrationResult`, диагностические команды/ответы, служебные события/ошибки канала) идёт внутри `PilProtectedFrame`. Оболочка сериализуется **собственным отдельным** `DataContractJsonSerializer` (UTF-8 без BOM, пространство имён `urn:solidpilot:pil.e2e.transport`) в `PilProtectedFrameCodec` и передаётся поверх транспортного length-prefix `IpcFraming`.
+- **`IpcEnvelope` и `IpcMessageCodec` НЕ изменялись** — сериализация UI IPC не затронута (проверено SHA-256 неизменности `IpcEnvelope.cs` и `IpcMessageCodec.cs` и живыми тестами UI pipe). Сама оболочка намеренно использует `Version` своего формата (сейчас `1`), а `IpcEnvelope.ProtocolVersion` при этом не меняется и UI `DataContract` не расширяется.
+- **Канонический бинарный вход HMAC-SHA256** (ключом служит соответствующий направлению 32-байтный `K_HostToAddIn` или `K_AddInToHost`, результат — 32 байта Base64URL без padding):
+  - строка с длиной: домен `"SolidPilot.PIL.E2E.FrameMAC.v1"`;
+  - `int32` LE: версия протокола PIL (`PilProtocol.ProtocolVersion`);
+  - `int32` LE: `frame.Version` (версия формата транспортной оболочки);
+  - строка с длиной: `frame.Direction` (`"HostToAddIn"` или `"AddInToHost"`);
+  - `int64` LE: **`frame.Sequence` — номер sequence входит в MAC**;
+  - строка с длиной: `frame.MessageType`;
+  - строка с длиной: `frame.MessageId`;
+  - строка с длиной: `frame.RequestId`;
+  - байт-маркер (`0` = `null`, `1` = задано) + строка с длиной: `frame.OperationId` (отсутствие `null` строго отличимо от пустой строки `""`);
+  - байтовый массив с 4-байтной длиной LE: **точные UTF-8 байты строки `frame.Payload`** (MAC покрывает ровно переданные байты JSON payload — даже изменение пробела или порядка полей внутри `Payload` ломает MAC).
+- На приёме `ValidateFrameStructure` проверяет наличие всех обязательных ключей (`IsRequired = true` в `[DataMember]` отклоняет отсутствующие ключи ещё сериализатором), каноничность `Mac` (Base64URL ровно 32 байта, без padding/стандартных символов) и диапазоны полей до дальнейшей проверки.
+
+### A.3.4. Replay protection и порядок проверок (`PilEndToEndEndpoint.VerifyInboundFrame`)
+Строго реализован порядок §4 задания:
+1. Структурная проверка и декодирование `Mac` (не меняет счётчик).
+2. **Сначала проверка MAC** по `_receiveKey` через `FixedTimeEquals`: при неверном MAC немедленный отказ `AuthFailed` — счётчик **не трогается**. (Тест доказывает это контрпримером: после отвергнутого кадра с битым MAC и `Sequence = 3` валидно подписанный кадр с тем же `Sequence = 3` успешно принимается — значит, номер 3 не был израсходован.)
+3. Проверка точного совпадения `frame.Direction` с ожидаемым направлением получателя (`AddInToHost` у Host и `HostToAddIn` у AddIn) — после MAC, тоже без изменения счётчика. В сочетании с разными ключами направлений отражённый пакет направления Host→AddIn не пройдёт MAC приёмника Host.
+4. **Затем атомарная проверка и обновление счётчика** в `PilSessionSequenceGuard.TryAcceptInbound` (единый `lock` вокруг проверки и записи):
+   - начальное значение счётчика — **1** (`_lastInboundSequence = 0`, первое валидное значение строго `1`);
+   - отклоняются значения `<= 0` и `<= lastAccepted` (повтор и меньший номер) — без изменения `lastAccepted`;
+   - **пропуски разрешены**: требование непрерывности (`last + 1`) не вводилось — прыжок `1 → 7` принимается (проверено тестом);
+   - после успешного принятия обновляется `_lastInboundSequence`; значение `long.MaxValue` принимается последним и выставляет `_inboundExhausted = true`, после чего любой следующий входящий кадр отклоняется уже по причине исчерпания (переполнение невозможно).
+5. **Только после `Accepted == true`** сессия разворачивает внутренний `MessageType`/`Payload`/`RequestId` и вызывает существующий обработчик `HandleAuthenticatedMessageAsync` (с повторной строгой проверкой внутренних DTO через `GetPayload<T>`). Для этого в сессии добавлено диагностическое свойство `LastDispatchedMessageType`, которое меняется только на этом шаге — тесты подтверждают, что при битом MAC оно **не меняется** (сообщение до dispatch не дошло). На уровне `PilBridgeSession` любой отказ проверки (`!verified.Accepted`) **завершает сеанс с отказом** (`LastErrorCode = <код отказа>`, переход в терминальный `Disconnected`, прерывание активных операций в памяти `Interrupted` и закрытие `Stream`).
+6. **Исходящий счётчик и защита от переполнения:**
+   - `_sendGuard.TryNextOutbound(out seq)` атомарно выдаёт `1, 2, 3…` независимо от принимаемых кадров; отдельный `PilSessionSequenceGuard` создаётся для каждого направления каждого сеанса.
+   - Если счётчик уже дошёл до `long.MaxValue` (исчерпан), `TryNextOutbound` выставляет `_outboundExhausted = true` и возвращает `false` **без инкремента и переполнения**.
+   - `CreateProtectedFrame` при `false` выбрасывает `PilIntegrationException(SequenceExhausted)`. В `PilBridgeSession` как потоковый цикл (`catch (PilIntegrationException)`), так и точки записи команд (`ExecuteDiagnosticAsync`/`ExecutePingAsync` с отдельным `catch` на `SequenceExhausted`) обрабатывают это как **отказ и немедленное завершение сеанса**: выставляется `LastErrorCode = SequenceExhausted`, `SessionState = Disconnected`, выполняется `TerminateSession`, закрывается поток сокета/трубы, команда не передаётся в транспорт (`CommandDispatchCount` не меняется) и повторной отправки нет.
+
+## A.4. Какие компоненты и файлы изменены (§9.4, §6, §7)
+
+Изменены **4 существующих tracked-файла**:
+1. `src/SolidPilot.ApplicationHost/Integration/PilHandshakeService.cs` — исправлен HKDF (IKM = `sharedSecret`, salt = хэш nonce, две направленные ветви Expand с domain separation по направлению/версии/ID), заменён ошибочный `DeriveSessionKey`; handshake proofs переведены на роли `AddIn`/`Host` + назначение + `MessageType` + версия + явный `handshakeContextId` + nonce; добавлен метод `DeriveDirectionalKeysAsync` и контейнер `PilDirectionalKeyPair`.
+2. `src/SolidPilot.ApplicationHost/Integration/PilBridgeSession.cs` — обновлён `PilSessionSequenceGuard` (атомарные `TryNextOutbound`/`TryAcceptInbound`, флаги исчерпания, защита от переполнения `long.MaxValue`); подключён `PilEndToEndEndpoint`: после handshake выводит направленные ключи, читает после handshake только `PilProtectedFrame`, проверяет MAC → направление → sequence перед dispatch и упаковывает в защищённую оболочку все исходящие сообщения после handshake (включая `PilError`); любой отказ MAC/sequence/открытого кадра завершает сеанс в `Disconnected` с кодом причины; переполнение счётчика завершает сеанс с отказом без отправки команды; добавлено read-only свойство `LastDispatchedMessageType` для наблюдения факта dispatch. Функции операций оставлены внутри `PilBridgeSession` (§6 задания).
+3. `src/SolidPilot.ApplicationHost/Integration/PilIntegrationException.cs` — добавлена одна константа кода `SequenceExhausted`.
+4. `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs` — тестовые хелперы адаптированы под защищённый канал (после handshake хелперы `SendPilEnvelope`/`ReadPilEnvelopeOrNull` прозрачно упаковывают/проверяют `PilProtectedFrame` через контекст `SimulatedE2EClient` конкретного потока; handshake клиентская часть переведена на роли/контекст/ключи через `SimulatedE2EClient`); обновлены крипто-тесты группы 17; добавлена **группа 22** E2E тестов с непрозрачным двух-пайповым Bridge-ретранслятором `OpaqueBridgePipeProxy`.
+
+Добавлен **1 новый `.cs` файл** (входит в сборку SDK globbing, `.csproj` не тронут):
+5. `src/SolidPilot.ApplicationHost/Integration/PilProtectedTransport.cs` — Bridge-specific оболочка `PilProtectedFrame` (9 полей, отдельный `[DataContract]` и `DataContractJsonSerializer`), кодек `PilProtectedFrameCodec` и канонический расчёт MAC, константы направлений `PilEndToEndDirections` и класс `PilEndToEndEndpoint` (с приватными ключами направлений и порядком MAC → direction → sequence).
+
+**Не менялись в этой корректировке:**
+- `src/SolidPilot.ApplicationHost/Program.cs` — не редактировался вообще (каркас интеграции в хост существующих конструкторов остался совместим; `BridgeProcessController` и `PilBridgeServer` не менялись, требование §7 «не менять Bridge lifecycle, если это не требуется» соблюдено);
+- `PilPairingService.cs`, `BridgeProcessController.cs`, `PilBridgeServer.cs`, `AdapterSecretStore.cs` — не менялись;
+- весь `SolidPilot.Contracts` (`IpcEnvelope.cs`, `IpcMessageCodec.cs`, `IpcPayloads.cs`, PIL контракты — сериализация общего UI IPC не менялась, оболочка отдельная);
+- `SolidPilot.ApplicationHost/Ipc/*` (UI IPC), `WindowsCredentialStore.cs`, `Persistence/*` и схема SQLite (таблица `PilAdapters` 5 колонок, никаких `PilOperations`); тесты не вызывали `Save`/`SetStatus` из сессии, новых записей Pairing не создавалось (`registry.WriteCallCount == 0` проверено тестом);
+- `SolidPilot.Core`, `SolidPilot.UI`, все `.csproj` и `.sln` — SHA-256 совпадают (приведены ниже), новых проектов и NuGet нет. `PilOperationCoordinator.cs` не создавался — функции операций оставлены в `PilBridgeSession` согласно §6 задания (и модель операций не менялась).
+
+## A.5. Результаты тестов с фактическими командами и количеством (§9.5)
+
+### Сборка (выполнена фактически)
+Команды (без `.sln`, без скачивания пакетов):
+- `dotnet build src/SolidPilot.Contracts/SolidPilot.Contracts.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build src/SolidPilot.Core/SolidPilot.Core.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build src/SolidPilot.ApplicationHost/SolidPilot.ApplicationHost.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+- `dotnet build integrations/solidworks/tests/Pil.G1.Contracts.Tests/Pil.G1.Contracts.Tests.csproj -c Release --ignore-failed-sources --disable-build-servers` → **exit 0, 0 предупреждений, 0 ошибок**.
+
+Точные коды возврата `0` получены отдельным запуском `dotnet build` без конвейеров.
+
+### Полные прогоны тестов
+Команда запуска:
+`./integrations/solidworks/tests/Pil.G1.Contracts.Tests/bin/Release/net10.0/Pil.G1.Contracts.Tests.exe`
+
+Выполнены **два последовательных полных прогона на итоговом коде** (в первый — полный stdout по группам, во второй — сводка по группам 17–22 и SUMMARY). Результаты обоих:
+- **Прогон 1: `Passed = 2471, Failed = 0, Total = 2471`, exit code = 0.**
+- **Прогон 2: `Passed = 2471, Failed = 0, Total = 2471`, exit code = 0.**
+- `Skipped = 0` — механизма пропуска тестов в runner нет, все 2471 проверки фактически выполнены.
+
+| Группа | Passed | Failed | Содержание |
+|---|---|---|---|
+| 1–10 (G-1 / G-1.3 регрессия) | 1674 | 0 | Контракты и кодек PIL — не сломаны |
+| 11–14 (G-2 и G-2.1 регрессия) | 377 | 0 | Классификатор, Default Deny, Deny Overrides, `AdapterId`, терминальность — не сломаны |
+| 15–16 (G-3 регрессия) | 71 | 0 | Миграция v1→v2 только `PilAdapters` и репозиторий адаптеров на временных БД — не сломаны |
+| 17 (G-4 крипто/HKDF/HMAC/sequence unit) | 45 | 0 | Обновлено: проверка, что **секрет реально входит в HKDF** (смена секрета меняет оба ключа), `K_HostToAddIn != K_AddInToHost`, свежие nonces разделяют сеансы, роли/контекст handshake в proofs |
+| 18 (G-4 сессия/сервер на Named Pipe) | 102 | 0 | Прогон через защищённый канал после handshake: версии, ID, replay handshake, PreAuth таймаут 1 с, EOF, разрывы, `Interrupted`, reconnect без повтора — **все прошли по защищённому протоколу** |
+| 19 (G-4 Pairing/секреты границы) | 23 | 0 | In-memory тестовый Pairing, TTL 5 мин, отсутствие CM-реализации |
+| 20 (G-4 Fail-Closed с реальным SQLite на временных БД) | 11 | 0 | `Revoked`/отсутствующий адаптер/повреждённая SQLite/сбой после Ready — `Ready` запрещён, `StorageUnavailable`, без отправки в транспорт |
+| 21 (реальные дочерние `ApplicationHost.exe` + UI pipe + `L-Bridge-A`) | 25 | 0 | **UI IPC на реальном дочернем Host работает без изменений**, параллельно с защищённой Bridge-сессией, независимость от разрыва UI pipe, жизненный цикл дочернего Bridge |
+| **22 (Новая E2E группа корректировки — 14 сценариев §5 через непрозрачный двух-пайповый Bridge)** | **141** | **0** | Детально по 14 сценариям ниже |
+| Вне групп | 2 | 0 | Контроль неизменности `%LOCALAPPDATA%\SolidPilot\solidpilot.db` (размер и mtime до/после) |
+| **ИТОГ** | **Passed = 2471** | **Failed = 0** | **Total = 2471, Skipped = 0** |
+
+### Покрытие 14 обязательных проверок §5 задания (все фактически прогнаны)
+1. **Успешный handshake с правильным общим секретом:** г22 тест 1 — случайный 32-байтный CSPRNG секрет передан Host (`InMemoryAdapterSecretStore`) и AddIn клиенту; handshake проходит сквозь непрозрачный Bridge на двух Named Pipes, `Success = true`, AddIn проверил `ServerProof` и вывел ключи.
+2. **Отказ при неправильном секрете:** г22 тест 2 — другой секрет на стороне клиента даёт `PilAuthResult Success=false, ErrorCode=AuthFailed`, ключи на клиенте не создаются. Плюс регрессионные проверки группы 18 и проверка на не-тестовом pipe в группе 21.
+3. **Успешная аутентификация сообщений в обоих направлениях:** г22 тест 1 — Host→AddIn команды (`PilGetCadStatus`, `PilPing`) проверены AddIn по MAC и sequence (`1` у `AdapterRegistrationResult`, затем `2` и `3` у команд), ответы AddIn→Host проверены Host по MAC и sequence и перевели операции в `Completed`.
+4. **Независимость ключей двух направлений:** г22 тест 4 — `K_HostToAddIn != K_AddInToHost`; кадр, подписанный ключом `K_HostToAddIn` для направления Host→AddIn, отклоняется приёмником Host на стороне `AddInToHost` с `AuthFailed` и неизменным счётчиком 0; встречные кадры проходят верно.
+5. **Отказ при изменении payload:** г22 тесты группы «5, 6, 10» (10 разных видов подмены полей) и реальный сценарий на цепочке с атакующим хуком в Bridge (`AdversarialMutateAddInToHost` меняет поле в ретранслируемом кадре): Host получает `AuthFailed`, сеанс закрывается в `Disconnected`, `LastDispatchedMessageType` остаётся неизменным (подделка не дошла до dispatch).
+6. **Отказ при изменении аутентифицируемых полей заголовка:** г22 тот же набор подмен проверяет изменение `Payload`, `MessageType` (тип), `MessageId` (идентификатор сообщения), `RequestId`, `OperationId` (включая переключение между заданным значением и `null`), `Direction` (направление), `Sequence` (sequence входит в MAC — изменение без пересчёта MAC даёт `AuthFailed`) и `Mac`. Проверка версии в MAC подтверждается покрытием `PilProtocol.ProtocolVersion` и `frame.Version` в каноническом входе MAC (при `Version` вне 1 кадр также отвергается проверкой структуры до dispatch). Плюс тест обратного направления: Bridge меняет `RequestId` в потоке Host→AddIn — AddIn отклоняет с `AuthFailed`.
+7. **Отказ при повторном sequence number:** г22 тест «7, 8, 9» — тот же кадр с **валидным MAC** и `Sequence = 1` отправлен повторно → `StaleSequence`, счётчик остаётся 1. На реальной цепочке сеанс завершается отказом (`LastErrorCode` проверен для понижающегося sequence; для повторного `==` тот же код `StaleSequence` и правило `TryAcceptInbound`).
+8. **Отказ при меньшем sequence number:** г22 тест «7, 8, 9» — кадр с **валидно пересчитанным MAC** и `Sequence = 4` после принятого `7` отклоняется (`StaleSequence`), счётчик остаётся 7; на реальной цепочке через pipe сеанс Host закрывается с `LastErrorCode == StaleSequence` и терминальным `Disconnected`.
+9. **Независимость счётчиков:** г22 тесты «7, 8, 9» и «1, 3» — направления имеют независимые счётчики, стартующие с 1 (`AddIn` отправляет 1, 2 независимо от числа принятых кадров Host; Host последовательно отправляет 1 (`AdapterRegistrationResult`), 2, 3 и AddIn проверяет рост).
+10. **Отказ при некорректном MAC без изменения счётчика:** г22 тест «5, 6, 10» — проверено дважды на каждой мутации: после отклонения кадра `Sequence = 3` с битым MAC (`LastReceivedSequence` остаётся 2) следующий **корректно подписанный** кадр `Sequence = 3` принимается (доказательство, что номер 3 не израсходован отказом), и `LastDispatchedMessageType` на сервере при битом MAC не меняется.
+11. **Отказ при переполнении счётчика:** г22 тест 11 — guard на границе `long.MaxValue - 1` выдаёт `long.MaxValue` и следующий вызов возвращает `false` без переполнения; входящий guard после `long.MaxValue` отклоняет последующие значения (`IsInboundExhausted`); на реальной сессии Host, у которой внутренний исходящий guard подведён к пределу (`long.MaxValue`), попытка отправить команду возвращает ошибку `SequenceExhausted` с **нулём отправленных команд** (`CommandDispatchCount` не изменился) и завершает сеанс в терминальном `Disconnected` с `LastErrorCode == SequenceExhausted`.
+12. **Невозможность Bridge получить секрет или производные ключи:** г22 тест 12 — рефлексия конструкторов и всех полей `OpaqueBridgePipeProxy` (только строки имён pipe; ни `byte[]`, ни secret store, ни endpoint/key pair) и свойств `PilProtectedFrame` (ни одного свойства `Key`/`Secret`); поведенческий тест подделки кадра с фальшивым MAC от имени Bridge — кадр отклонён AddIn, счётчик 0.
+13. **Сохранение существующей работы UI IPC:** группа 1–8 регрессия `Contracts`/UI IPC, группа 22 тест «13, 14» (проверка round-trip `IpcMessageCodec` `PingRequest`) и особенно **группа 21** на реальном дочернем `ApplicationHost.exe`: `PingRequest` на UI pipe отвечает параллельно с активной Bridge-сессией, после разрыва/переподключения UI pipe и после попытки `HostShutdownRequest` на Bridge pipe — Host штатно завершается через UI `HostShutdownRequest` с кодом `0`. `IpcEnvelope.cs` и `IpcMessageCodec.cs` побайтово не менялись (SHA-256 приведены ниже).
+14. **Обработка разрыва соединения и завершения сеанса:** г22 тест «13, 14» — обрыв обоих каналов непрозрачным Bridge (`CutBothLinks()`) при выполняющейся защищённой команде: Host завершает ожидание операции без зависания, исход — `Interrupted`, сессия становится терминальной `Disconnected`, AddIn видит закрытие канала; плюс тест, что новые nonces с тем же секретом дают другие ключи (ключи не переиспользуются между сеансами) и группа 18 reconnect без повторной отправки старых команд.
+
+### Честная история промежуточных ошибок во время корректировки
+1. **Сборка runner:** одна попытка не прошла из-за ошибки расстановки скобок в тестовом `Program.cs` (`CS1519`, `CS1513`, `CS1022` — тестовый метод `ReadVerifiedInnerEnvelope` вставился в конец класса `Program` перед `CheckOptionalGuid` вместо внутренней области `SimulatedE2EClient`). Обнаружено анализом баланса скобок, код перенесён в правильный класс (отдельное предупреждение было о том, что старый `.exe` запускался после неудачной сборки — последующие прогоны выполнялись строго через `&&` только после успешной сборки).
+2. **Предупреждение `CS0649`:** поле `AdversarialMutateHostToAddIn` на тестовом ретрансляторе объявлялось, но не использовалось (1 предупреждение в одной сборке). Вместо подавления предупреждения поле задействовано в новом явном тесте атаки Bridge на направление Host→AddIn — сборка вернулась к **0 предупреждений**.
+3. **Промежуточный прогон (`Passed = 2465, Failed = 2, Total = 2467`):** в группе 22 упали 2 проверки ожидаемого номера sequence (`== 1` и `== 2`), поскольку тест забыл, что защищённый ответ `AdapterRegistrationResult` уже использовал номер **1** у Host-исходящего счётчика (первые команды правильно получили номера **2** и **3**, MAC при этом сошёлся!). Сам механизм счётчика работал верно — исправлены только ожидаемые значения в тесте (и убрано блокирование на 30-секундном таймауте ожидания задачи в одном из тестов — ожидание вынесено за закрытие цепочки с проверкой быстрого `Interrupted` за 5 с). Production-код после этого менялся только один раз для обработки `SequenceExhausted` до перезапуска, и затем **два итоговых полных прогона дали 2471/2471, Failed = 0, exit 0**.
+
+## A.6. Ограничения, которые сохраняются до реального AddIn и Pairing (§9.6)
+
+- **Production-ready криптографическая защита НЕ заявляется.** Это проверяемый тестовый каркас E2E аутентификации на тестовых секретах и симулированном конечном узле AddIn. Реального AddIn в SOLIDWORKS и реального Pairing нет — криптографическая интеграция на реальном канале SOLIDWORKS не проверена и здесь не заявляется.
+- **Источник тестового секрета на G-4:** в непроцессных тестах используется `InMemoryAdapterSecretStore` с явно переданным тестовым 32-байтным секретом (секрет нигде не пишется на диск и не попадает в CM). В дочернем `ApplicationHost.exe` тестовый секрет по-прежнему берётся из публичного детерминированного вектора `PilTestSecretFixture` (и активен **только** для имен pipe `SolidPilot.Test.*` — на любых других именах `Program.cs` передаёт `null` secret store, HMAC тестового ключа отклоняется как `AuthFailed`, что подтверждено тестом группы 21). Это не секретная хранилка и не распределение ключа.
+- **Модель угроз и `MAC` без шифрования:** HMAC защищает рабочие кадры от подделки, модификации и повтора сквозь посредника, но не скрывает содержимое `Payload` от того, кто читает сырые байты на транспорте. Для Foundation V1 в задании не требовалось шифрование рабочих сообщений (только HMAC) — если позже потребуется конфиденциальность рабочего потока, это потребует отдельного решения по алгоритму AEAD/шифрования (не расширялось в этой задаче).
+- **Доверие и SQLite:** сессия читает доверие из `IAdapterRegistryRepository` только на чтение, Fail-Closed при `Revoked`/отсутствии записи/ошибке БД сохранён и проверен. Тестовые строки в `PilAdapters` создавались только в новых временных БД `%TEMP%` (как тестовые данные механики хранения G-3) или подавались in-memory фикстурой — в боевой `PilAdapters` ничего не записывалось. Восстановления `Revoked → Active` сессией не происходит.
+- **Ограничение одного активного сеанса на `PilBridgeServer`:** последовательный цикл с `maxNumberOfServerInstances = 1` — согласованная простота V1 (строка 666 `_V1.md`). Координатор операций оставлен внутри `PilBridgeSession` по п. 6 задания; модель операций (in-memory `Active`/`CancelRequested` → 4 терминала, без `PilOperations` и аудита БД) не менялась.
+
+## A.7. Вопросы, остающиеся за пределами G-4 (§9.7)
+
+1. **Реальное Pairing и распределение постоянного общего секрета** между Host и AddIn без его появления у Bridge и без передачи в открытом виде по каналу (порядок установления общего секрета в модели `shared` до начала первого защищённого handshake, выдача/хранение секрета в Windows Credential Manager через `IAdapterSecretStore` реальной реализацией, отзыв и ротация секрета). Всё это по `OQ-V1-04` отложено до отдельного решения пользователя.
+2. **Настоящий AddIn внутри SOLIDWORKS (.NET Framework 4.8), COM STA-маршалинг и сквозной транспорт G-5:** реальный AddIn будет использовать ту же схему HKDF/HMAC/sequence (алгоритмы `HMACSHA256`, `SHA256`, `RandomNumberGenerator` и BCL доступны в .NET 4.8; класс `PilProtectedTransport` использует `System.Text.Json` для вспомогательного `ExtractOperationId` — при переносе логики проверки в будущий AddIn .NET 4.8 нужно будет либо вынести общие примитивы в совместимую библиотеку без `net10`-специфики, либо заменить мелкую функцию поиска `OperationId` в строке payload на `DataContractJsonSerializer` из BCL без `System.Text.Json`, так как `AddIn` не ссылается на `ApplicationHost`). В текущей задаче этот перенос не делался (AddIn не создаётся).
+3. **Взаимодействие рукопожатия T1 транспорта Bridge с E2E рукопожатием Host ↔ AddIn на сквозном пути G-5:** на G-4 в `PilBridgeSession` физический pipe-клиент на T1 ретранслирует прозрачно пакеты конечного AddIn (или скриптовый клиент сам играет E2E-роль AddIn в тестах плеча). При подключении настоящего внешнего процесса Bridge в G-5 нужно зафиксировать порядок прохождения `PreAuth` на уровне транспортного плеча Named Pipe и прозрачного сквозного handshake AddIn↔Host, не давая Bridge владеть секретом.
+4. **Синхронизация управляющего текста плана `_V1.md`:** файл плана на диске не редактировался (не менялся — SHA-256 приведён ниже) и по-прежнему не содержит записи о закрытии `OQ-V1-03` таблицей из задания и о статусе реализации G-4. Документальная синхронизация — только по отдельному решению пользователя.
+5. **Предварительный таймаут операции:** `PilProtocol.DefaultCommandTimeoutSeconds = 30` из G-1 остаётся неизменным предварительным значением (используется сессией как дефолтный `OperationTimeout`).
+
+### Контрольные хэши (подтверждение неизменности защищённых файлов после корректировки)
+- `SolidPilot.sln` — `d348da012c908fe8d7a938fce797d20153b964d9cea0819eb8d00d74bec5c2c4`
+- Все 4 основных `.csproj` — не изменились: `Core` `9f9f294b3169d61c9c135ed1802f9af8947a28d4fb41ea6eea3c8f4241c80838`, `Contracts` `b0eb7f2f0253dcc94b1cf3c073ca94c3705009d53ef1727b7fe77c4cc1d61619`, `ApplicationHost` `b396e593a5e1e39080a66811985a943d3cc7742360a7d595ea41545cafb88ac0`, `UI` `bd1aa849a77f6214125f44e3545a3480083c677794463edf76de3e2c3c4b9e92`.
+- UI IPC и контракты: `src/SolidPilot.Contracts/Ipc/IpcEnvelope.cs` (`6edf33b74661ae4f15a5b768b3530b280ad3fa0263f55a05f0c29c12af8ebda3`), `IpcMessageCodec.cs` (`52f3845dcff0c462b70451fe7d5365ce97ba8f0614aa191194e441cbb34bb0ab`), `IpcPayloads.cs` (`1529c4d005fd1c21a9aa2aeb9c549c8d64b355116cb612796633112fe17b618a`), `src/SolidPilot.ApplicationHost/Ipc/IpcServer.cs` (`22dd9e746d3e4999f369bc9f0a85e0e0d42a7b0d68c4a90d45e2cb217301c741`) — все побайтово неизменны (проверены хэшами, `git diff` по `Contracts` и `Ipc/` пуст).
+- `WindowsCredentialStore.cs` — `82734223349e4e7027012b708208ca7b0ae0ab0692d8ea0e07cd4187c671128f` (не менялся), `SchemaMigrator.cs` — `b6887013efa79a6592bfe933e6b0271afec64934c79a88daf925b1ec55021ac4` (не менялся).
+- `src/SolidPilot.ApplicationHost/Program.cs` — `3fe2a9f0fb44924d3ce36186be66d75a60c715cf02ac01b63cfb7942c33dc8e6` (как в коммите `3249eed G-4` — в корректировке не редактировался).
+- `CLAUDE.md` — `e202079cf2c227bdff22445623dad525e2b22df78847762baeb9fcd64cc04fef`; `Этап 0. Подготовка Integration Foundation_V1.md` — `ff8d0d69c80363834a328460d7e95da50fba96dec519ea7735af5049896862a0`.
+
+### Изоляция тестов и состояние процессов
+- Все временные БД — новые папки с чистым именем GUID внутри `%TEMP%` с выставленным `SOLIDPILOT_DB_PATH` и проверкой `DatabasePaths.ResolveDatabasePath()`, удаление после `SqliteConnection.ClearAllPools()` и проверки пути. Пользовательская БД не открывалась и не менялась (контрольный тест mtime/размера прошёл в обоих прогонах).
+- Все Named Pipe — уникальные `SolidPilot.Test.*` (и одно контролируемое имя `SolidPilot.NonTest.G4.*` для проверки запрета TestOnly). Дочерние процессы запускались только самим тестом с явными тестовыми pipe/env и убивались при очистке только сохранённые объекты `Process`. После финального прогона проверка PowerShell показала: **0 запущенных процессов тестового runner и 0 процессов `SolidPilot.ApplicationHost`**. Временные логи моих прогонов в `%TEMP%` удалены сразу после чтения.
+
+### Итоговый `git status` после корректировки
+
+`git diff --name-only` (изменённые tracked-файлы, без учёта отчёта):
+- `integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs`
+- `src/SolidPilot.ApplicationHost/Integration/PilBridgeSession.cs`
+- `src/SolidPilot.ApplicationHost/Integration/PilHandshakeService.cs`
+- `src/SolidPilot.ApplicationHost/Integration/PilIntegrationException.cs`
+
+Untracked — ровно новый файл `PilProtectedTransport.cs` и этот отчёт. `git diff --cached` пуст. Ветка `main`, `HEAD = 3249eed25ef7692418e462a2aeff9a6921ed59d2`.
+
+Фактический вывод `git status --short --untracked-files=all`:
+
+```text
+ M "Report_G-4 - Host Bridge integration foundation.md"
+ M integrations/solidworks/tests/Pil.G1.Contracts.Tests/Program.cs
+ M src/SolidPilot.ApplicationHost/Integration/PilBridgeSession.cs
+ M src/SolidPilot.ApplicationHost/Integration/PilHandshakeService.cs
+ M src/SolidPilot.ApplicationHost/Integration/PilIntegrationException.cs
+?? src/SolidPilot.ApplicationHost/Integration/PilProtectedTransport.cs
+```
+
+**Остановка после корректировки G-4:** работа остановлена после подготовки отчёта. Следующий этап (G-5, реальный AddIn, реальное Pairing, Credential Manager, SOLIDWORKS, COM) **не начинается** без отдельного явного разрешения пользователя.

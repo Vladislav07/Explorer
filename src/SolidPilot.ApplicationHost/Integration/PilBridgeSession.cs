@@ -32,6 +32,8 @@ namespace SolidPilot.ApplicationHost.Integration
         private readonly object _gate = new object();
         private long _lastInboundSequence; // starts at 0; first valid sequence is 1
         private long _nextOutboundSequence; // incremented to produce next outbound sequence starting at 1
+        private bool _inboundExhausted;
+        private bool _outboundExhausted;
 
         public string Direction { get; }
 
@@ -45,27 +47,65 @@ namespace SolidPilot.ApplicationHost.Integration
             get { lock (_gate) return _lastInboundSequence; }
         }
 
+        public long LastOutboundSequence
+        {
+            get { lock (_gate) return _nextOutboundSequence; }
+        }
+
+        public bool IsInboundExhausted
+        {
+            get { lock (_gate) return _inboundExhausted; }
+        }
+
+        public bool IsOutboundExhausted
+        {
+            get { lock (_gate) return _outboundExhausted; }
+        }
+
+        /// <summary>
+        /// Atomic check-and-update AFTER MAC verification. Repeated (== last) or smaller (&lt; last) sequences
+        /// and non-positive values are rejected without mutating state. Reaching long.MaxValue marks inbound
+        /// sequence space exhausted so subsequent messages are refused (no overflow).
+        /// </summary>
         public bool TryAcceptInbound(long sequence)
         {
             lock (_gate)
             {
-                if (sequence <= 0 || sequence <= _lastInboundSequence)
+                if (_inboundExhausted || sequence <= 0 || sequence <= _lastInboundSequence)
                     return false;
 
                 _lastInboundSequence = sequence;
+                if (sequence == long.MaxValue)
+                    _inboundExhausted = true;
+                return true;
+            }
+        }
+
+        public bool TryNextOutbound(out long sequence)
+        {
+            lock (_gate)
+            {
+                if (_outboundExhausted || _nextOutboundSequence == long.MaxValue)
+                {
+                    _outboundExhausted = true;
+                    sequence = 0;
+                    return false;
+                }
+
+                _nextOutboundSequence++;
+                sequence = _nextOutboundSequence;
+                if (_nextOutboundSequence == long.MaxValue)
+                    _outboundExhausted = true;
                 return true;
             }
         }
 
         public long NextOutbound()
         {
-            lock (_gate)
-            {
-                if (_nextOutboundSequence == long.MaxValue)
-                    throw new PilIntegrationException(PilIntegrationErrorCodes.StaleSequence, "Sequence counter exhausted.");
-                _nextOutboundSequence++;
-                return _nextOutboundSequence;
-            }
+            long s;
+            if (!TryNextOutbound(out s))
+                throw new PilIntegrationException(PilIntegrationErrorCodes.SequenceExhausted, "Outbound sequence counter exhausted.");
+            return s;
         }
     }
 
@@ -118,6 +158,8 @@ namespace SolidPilot.ApplicationHost.Integration
         private int _interruptedOperationCount;
         private PilHelloPayload _hello;
         private string _serverNonce;
+        private string _handshakeContextId;
+        private PilEndToEndEndpoint _endToEnd;
         private CancellationToken _hostShutdownToken;
 
         public string SessionState { get { return Volatile.Read(ref _state); } private set { Volatile.Write(ref _state, value); } }
@@ -125,6 +167,7 @@ namespace SolidPilot.ApplicationHost.Integration
         public string LastErrorCode { get; private set; }
         public string LastDisconnectReason { get; private set; }
         public string LastLinkEventKind { get; private set; }
+        public string LastDispatchedMessageType { get; private set; }
         public string AdapterId => _hello != null ? _hello.AdapterId : null;
         public string AdapterInstanceId => _hello != null ? _hello.AdapterInstanceId : null;
         public string BridgeInstanceId => _hello != null ? _hello.BridgeInstanceId : null;
@@ -211,32 +254,32 @@ namespace SolidPilot.ApplicationHost.Integration
                         break;
                     }
 
-                    IpcEnvelope env;
-                    try
-                    {
-                        env = PilMessageCodec.DecodeEnvelope(frameBytes);
-                        PilMessageCodec.ValidateEnvelope(env);
-                    }
-                    catch (IpcProtocolException pex)
-                    {
-                        LastErrorCode = pex.ErrorCode;
-                        LastDisconnectReason = "InvalidMessage";
-                        await TrySendErrorAsync(pex.ErrorCode, "Message rejected by protocol validation.").ConfigureAwait(false);
-                        break;
-                    }
-
-                    // Direction table enforced for every incoming message on T1 (Bridge -> Host).
-                    if (!PilMessageTypes.IsDirectionAllowed(env.MessageType, PilMessageTypes.DirectionBridgeToHost))
-                    {
-                        string code = SessionState == PilConnectionStates.PreAuth ? PilErrorCodes.PreAuthRequired : PilErrorCodes.PermissionDenied;
-                        LastErrorCode = code;
-                        LastDisconnectReason = "DirectionRejected";
-                        await TrySendErrorAsync(code, "Message direction is not allowed for this peer.").ConfigureAwait(false);
-                        break;
-                    }
+                    IpcEnvelope env = null;
 
                     if (SessionState == PilConnectionStates.PreAuth)
                     {
+                        // Handshake phase (PreAuth): only PilHello / PilAuthResponse PIL envelopes accepted.
+                        try
+                        {
+                            env = PilMessageCodec.DecodeEnvelope(frameBytes);
+                            PilMessageCodec.ValidateEnvelope(env);
+                        }
+                        catch (IpcProtocolException pex)
+                        {
+                            LastErrorCode = pex.ErrorCode;
+                            LastDisconnectReason = "InvalidMessage";
+                            await TrySendErrorAsync(pex.ErrorCode, "Message rejected by protocol validation.").ConfigureAwait(false);
+                            break;
+                        }
+
+                        if (!PilMessageTypes.IsDirectionAllowed(env.MessageType, PilMessageTypes.DirectionBridgeToHost))
+                        {
+                            LastErrorCode = PilErrorCodes.PreAuthRequired;
+                            LastDisconnectReason = "DirectionRejected";
+                            await TrySendErrorAsync(PilErrorCodes.PreAuthRequired, "Message direction is not allowed before authentication.").ConfigureAwait(false);
+                            break;
+                        }
+
                         bool keepGoing = await HandlePreAuthMessageAsync(env, handshakeStep).ConfigureAwait(false);
                         if (env.MessageType == PilMessageTypes.PilHello && SessionState == PilConnectionStates.PreAuth && handshakeStep == 0)
                         {
@@ -249,7 +292,46 @@ namespace SolidPilot.ApplicationHost.Integration
                     }
                     else if (SessionState == PilConnectionStates.Authenticated || SessionState == PilConnectionStates.Registering || SessionState == PilConnectionStates.Ready)
                     {
-                        bool keepGoing = await HandleAuthenticatedMessageAsync(env).ConfigureAwait(false);
+                        // Post-handshake phase: EVERY frame MUST be an E2E PilProtectedFrame.
+                        // Order inside VerifyInboundFrame: MAC first, then atomic sequence check+update, and ONLY THEN dispatch.
+                        if (_endToEnd == null)
+                        {
+                            LastErrorCode = PilErrorCodes.InvalidStateTransition;
+                            LastDisconnectReason = "MissingEndToEndKeys";
+                            break;
+                        }
+
+                        PilProtectedFrame protectedFrame;
+                        try
+                        {
+                            protectedFrame = PilProtectedFrameCodec.Decode(frameBytes);
+                        }
+                        catch (Exception)
+                        {
+                            LastErrorCode = PilErrorCodes.InvalidPayload;
+                            LastDisconnectReason = "UnprotectedPostAuthFrame";
+                            break; // terminate session with refusal (no dispatch)
+                        }
+
+                        PilInboundVerificationResult verified = _endToEnd.VerifyInboundFrame(protectedFrame);
+                        if (!verified.Accepted)
+                        {
+                            LastErrorCode = verified.ErrorCode;
+                            LastDisconnectReason = "ProtectedFrameRejected";
+                            break; // close session with refusal — bad MAC/replay/exhaustion never reaches dispatch
+                        }
+
+                        // Inner message wrapped into an in-memory envelope view solely for existing strict inner DTO validation.
+                        IpcEnvelope inner = new IpcEnvelope
+                        {
+                            ProtocolVersion = PilProtocol.ProtocolVersion,
+                            MessageId = verified.MessageId,
+                            MessageType = verified.MessageType,
+                            RequestId = verified.RequestId,
+                            Payload = verified.Payload
+                        };
+
+                        bool keepGoing = await HandleAuthenticatedMessageAsync(inner).ConfigureAwait(false);
                         if (!keepGoing) break;
                     }
                     else
@@ -269,6 +351,12 @@ namespace SolidPilot.ApplicationHost.Integration
             catch (ObjectDisposedException)
             {
                 LastDisconnectReason = "PipeClosed";
+            }
+            catch (PilIntegrationException pex)
+            {
+                // Includes SequenceExhausted on outbound overflow: session terminates with explicit refusal.
+                LastErrorCode = pex.Code;
+                LastDisconnectReason = "SessionRefusal";
             }
             catch (Exception ex)
             {
@@ -322,8 +410,9 @@ namespace SolidPilot.ApplicationHost.Integration
                 }
 
                 _hello = hello;
+                _handshakeContextId = env.RequestId; // session-specific handshake context bound into proofs
                 string serverNonce;
-                PilChallengePayload challenge = _handshakeService.BuildChallenge(hello, out serverNonce);
+                PilChallengePayload challenge = _handshakeService.BuildChallenge(hello, _handshakeContextId, out serverNonce);
                 _serverNonce = serverNonce;
                 await SendEnvelopeAsync(PilMessageCodec.Create(PilMessageTypes.PilChallenge, env.RequestId, challenge), CancellationToken.None).ConfigureAwait(false);
                 return true;
@@ -343,7 +432,7 @@ namespace SolidPilot.ApplicationHost.Integration
                 PilAuthResultPayload result;
                 try
                 {
-                    result = await _handshakeService.VerifyAuthResponseAsync(_hello, _serverNonce, env, CancellationToken.None).ConfigureAwait(false);
+                    result = await _handshakeService.VerifyAuthResponseAsync(_hello, _serverNonce, _handshakeContextId, env, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (IpcProtocolException)
                 {
@@ -380,6 +469,17 @@ namespace SolidPilot.ApplicationHost.Integration
                     return false;
                 }
 
+                // Derive two independent directional keys via HKDF with shared Adapter secret as IKM.
+                PilDirectionalKeyPair keys = await _handshakeService.DeriveDirectionalKeysAsync(_hello, _serverNonce, CancellationToken.None).ConfigureAwait(false);
+                if (keys == null)
+                {
+                    LastErrorCode = PilErrorCodes.AuthFailed;
+                    LastDisconnectReason = "KeyDerivationUnavailable";
+                    SessionState = PilConnectionStates.Disconnected;
+                    return false;
+                }
+
+                _endToEnd = PilEndToEndEndpoint.CreateForHost(keys.HostToAddInKey, keys.AddInToHostKey);
                 SessionState = PilConnectionStates.Authenticated;
                 return true;
             }
@@ -387,7 +487,8 @@ namespace SolidPilot.ApplicationHost.Integration
 
         private async Task<bool> HandleAuthenticatedMessageAsync(IpcEnvelope env)
         {
-            // These types are allowed by direction table Bridge->Host, but validate concrete payloads via PIL codec.
+            // Reached ONLY after E2E MAC and sequence guard passed. Inner payload type still validated below.
+            LastDispatchedMessageType = env.MessageType;
             switch (env.MessageType)
             {
                 case PilMessageTypes.AdapterRegistration:
@@ -655,6 +756,16 @@ namespace SolidPilot.ApplicationHost.Integration
                 await SendEnvelopeAsync(env, callerToken).ConfigureAwait(false);
                 Interlocked.Increment(ref _commandDispatchCount);
             }
+            catch (PilIntegrationException pex) when (pex.Code == PilIntegrationErrorCodes.SequenceExhausted)
+            {
+                _pendingOperations.TryRemove(requestId, out _);
+                LastErrorCode = PilIntegrationErrorCodes.SequenceExhausted;
+                SessionState = PilConnectionStates.Disconnected;
+                TerminateSession("SequenceExhausted");
+                try { _stream.Dispose(); } catch { }
+                CompleteOperationTransition(pending, PilOperationStatuses.Interrupted, PilIntegrationErrorCodes.SequenceExhausted, "Sequence counter exhausted — session refused and closed.");
+                return pending.Completion.Task.Result;
+            }
             catch (Exception)
             {
                 _pendingOperations.TryRemove(requestId, out _);
@@ -695,6 +806,16 @@ namespace SolidPilot.ApplicationHost.Integration
             {
                 await SendEnvelopeAsync(env, callerToken).ConfigureAwait(false);
                 Interlocked.Increment(ref _commandDispatchCount);
+            }
+            catch (PilIntegrationException pex) when (pex.Code == PilIntegrationErrorCodes.SequenceExhausted)
+            {
+                _pendingOperations.TryRemove(requestId, out _);
+                LastErrorCode = PilIntegrationErrorCodes.SequenceExhausted;
+                SessionState = PilConnectionStates.Disconnected;
+                TerminateSession("SequenceExhausted");
+                try { _stream.Dispose(); } catch { }
+                CompleteOperationTransition(pending, PilOperationStatuses.Interrupted, PilIntegrationErrorCodes.SequenceExhausted, "Sequence counter exhausted — session refused and closed.");
+                return pending.Completion.Task.Result;
             }
             catch (Exception)
             {
@@ -837,7 +958,20 @@ namespace SolidPilot.ApplicationHost.Integration
 
         private async Task SendEnvelopeAsync(IpcEnvelope envelope, CancellationToken callerToken)
         {
-            byte[] bytes = PilMessageCodec.Encode(envelope);
+            byte[] bytes;
+            if (SessionState == PilConnectionStates.PreAuth || _endToEnd == null)
+            {
+                // Only handshake phase messages travel as plain PIL IpcEnvelope.
+                bytes = PilMessageCodec.Encode(envelope);
+            }
+            else
+            {
+                // Every post-handshake message is wrapped into E2E HMAC+sequence protected PilProtectedFrame.
+                string operationId = PilEndToEndEndpoint.ExtractOperationId(envelope.Payload);
+                PilProtectedFrame frame = _endToEnd.CreateProtectedFrame(envelope.MessageType, envelope.RequestId, operationId, envelope.Payload);
+                bytes = PilProtectedFrameCodec.Encode(frame);
+            }
+
             await _writeGate.WaitAsync(callerToken).ConfigureAwait(false);
             try
             {
@@ -861,10 +995,8 @@ namespace SolidPilot.ApplicationHost.Integration
                     new PilErrorPayload { ErrorCode = errorCode ?? PilErrorCodes.InvalidPayload, Message = string.IsNullOrEmpty(safeMessage) ? "Protocol error." : safeMessage });
                 using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1)))
                 {
-                    byte[] bytes = PilMessageCodec.Encode(env);
-                    await _writeGate.WaitAsync(cts.Token).ConfigureAwait(false);
-                    try { await IpcFraming.WriteFrameAsync(_stream, bytes, cts.Token).ConfigureAwait(false); }
-                    finally { _writeGate.Release(); }
+                    // Route via SendEnvelopeAsync so post-handshake error notifications are ALSO protected (or not sent on bad channel).
+                    await SendEnvelopeAsync(env, cts.Token).ConfigureAwait(false);
                 }
             }
             catch

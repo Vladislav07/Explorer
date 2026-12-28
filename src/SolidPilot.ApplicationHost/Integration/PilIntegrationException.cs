@@ -25,6 +25,7 @@ namespace SolidPilot.ApplicationHost.Integration
         public const string AdapterTrustUnconfirmed = "AdapterTrustUnconfirmed";
         public const string AuthFailed = "AuthFailed";
         public const string StaleSequence = "StaleSequence";
+        public const string SequenceExhausted = "SequenceExhausted";
         public const string InvalidStateTransition = "InvalidStateTransition";
         public const string PairingConsentDenied = "PairingConsentDenied";
         public const string PairingGrantInvalid = "PairingGrantInvalid";
