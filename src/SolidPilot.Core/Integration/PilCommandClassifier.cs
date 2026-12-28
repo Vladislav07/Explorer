@@ -4,9 +4,11 @@ using System.Collections.Generic;
 namespace SolidPilot.Core.Integration
 {
     /// <summary>
-    /// Closed Host/Core command classifier over canonical command names (C.7).
-    /// Conservative: anything not explicitly registered in the classifier table is Unknown (never Read-only).
-    /// Never accepts an external isMutating flag or caller-supplied classification.
+    /// Closed Host/Core classifier of CAD-Adapter commands over canonical command names (C.7).
+    /// Classifies only CAD-Adapter commands; Host/IPC transport diagnostics do not belong to this allowlist.
+    /// Conservative: anything not in the table is Unknown (never Read-only).
+    /// The production table is fixed (only Diagnostic.Ping and Diagnostic.GetCadStatus) and cannot be
+    /// extended through public constructors or public registration APIs. This class is sealed and non-virtual.
     /// </summary>
     public sealed class PilCommandClassifier
     {
@@ -16,8 +18,8 @@ namespace SolidPilot.Core.Integration
         private readonly Dictionary<string, string> _classificationsByCommand;
 
         /// <summary>
-        /// Creates the production closed allowlist of G-2: only Diagnostic.Ping and Diagnostic.GetCadStatus (Read-only).
-        /// No Mutating command is present in this production allowlist.
+        /// Public constructor: always creates the fixed production allowlist of G-2
+        /// (Diagnostic.Ping and Diagnostic.GetCadStatus as Read-only). No custom table accepted publicly.
         /// </summary>
         public PilCommandClassifier()
             : this(CreateProductionAllowlist())
@@ -25,11 +27,10 @@ namespace SolidPilot.Core.Integration
         }
 
         /// <summary>
-        /// Creates a classifier from an explicit command table (a copy is taken; later changes to the input do not affect it).
-        /// Intended for controlled composition and for tests that need an empty table or a Mutating test entry.
-        /// Keys must be non-empty exact strings; values must be Read-only, Mutating or Unknown.
+        /// Private table constructor (defensive copy and validation). Never exposed as public API,
+        /// so callers cannot inject custom Read-only commands into a production instance.
         /// </summary>
-        public PilCommandClassifier(IDictionary<string, string> commandTable)
+        private PilCommandClassifier(IDictionary<string, string> commandTable)
         {
             if (commandTable == null)
             {
@@ -51,6 +52,15 @@ namespace SolidPilot.Core.Integration
 
                 _classificationsByCommand.Add(entry.Key, entry.Value);
             }
+        }
+
+        /// <summary>
+        /// Controlled internal-only factory for test scenarios (empty table or test Mutating command).
+        /// Not public API: production callers have no access to it.
+        /// </summary>
+        internal static PilCommandClassifier CreateTestInstance(IDictionary<string, string> commandTable)
+        {
+            return new PilCommandClassifier(commandTable);
         }
 
         /// <summary>

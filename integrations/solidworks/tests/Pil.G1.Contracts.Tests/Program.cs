@@ -46,6 +46,7 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("11. G-2 Command classifier closed allowlist and conservative behavior", TestG2ClassifierGroup);
             RunGroup("12. G-2 Permission policy Default Deny, Deny Overrides, scope and signatures", TestG2PermissionPolicyGroup);
             RunGroup("13. G-2 Session operation rules, minimal models and Core dependency isolation", TestG2SessionRulesAndModelsGroup);
+            RunGroup("14. G-2.1 Core policy hardening (closed allowlist, AdapterId, diagnostic domain)", TestG21HardeningGroup);
 
             Console.WriteLine("=====================================================");
             Console.WriteLine(string.Format("SUMMARY: Passed = {0}, Failed = {1}, Total = {2}", _passedCount, _failedCount, _passedCount + _failedCount));
@@ -1524,7 +1525,7 @@ namespace Pil.G1.Contracts.Tests
                     { "Diagnostic.Ping", PilCommandClassifications.ReadOnly },
                     { "Test.MutatePart", PilCommandClassifications.Mutating }
                 };
-                var testClassifier = new PilCommandClassifier(testTable);
+                var testClassifier = CreateTestClassifier(testTable);
                 Check(testClassifier.Classify("Test.MutatePart") == PilCommandClassifications.Mutating, "Test Mutating entry classified Mutating");
                 Check(testClassifier.Classify("Diagnostic.Ping") == PilCommandClassifications.ReadOnly, "ReadOnly entry in test table works");
 
@@ -1541,7 +1542,7 @@ namespace Pil.G1.Contracts.Tests
 
             RunTest("Empty classifier table makes EVERYTHING Unknown (even Diagnostic.Ping)", () =>
             {
-                var emptyClassifier = new PilCommandClassifier(new Dictionary<string, string>(StringComparer.Ordinal));
+                var emptyClassifier = CreateTestClassifier(new Dictionary<string, string>(StringComparer.Ordinal));
                 Check(emptyClassifier.Classify("Diagnostic.Ping") == PilCommandClassifications.Unknown, "Empty table -> Diagnostic.Ping Unknown");
                 Check(emptyClassifier.Classify("Diagnostic.GetCadStatus") == PilCommandClassifications.Unknown, "Empty table -> Diagnostic.GetCadStatus Unknown");
             });
@@ -1647,7 +1648,7 @@ namespace Pil.G1.Contracts.Tests
                     { "Diagnostic.Ping", PilCommandClassifications.ReadOnly },
                     { "Test.DeleteFeature", PilCommandClassifications.Mutating }
                 };
-                var policy = new PilPermissionPolicy(new PilCommandClassifier(customTable));
+                var policy = CreatePolicyWithTestClassifier(CreateTestClassifier(customTable));
                 var adapter = ActiveAdapter();
                 var forgedMeta = new Dictionary<string, object>
                 {
@@ -1878,6 +1879,201 @@ namespace Pil.G1.Contracts.Tests
                 Check(CoreOperationStatuses.Cancelled == PilOperationStatuses.Cancelled, "Cancelled status string identical to Contracts");
                 Check(CoreOperationStatuses.Interrupted == PilOperationStatuses.Interrupted, "Interrupted status string identical to Contracts");
                 Check(CoreOperationStatuses.Failed == PilOperationStatuses.Failed, "Failed status string identical to Contracts");
+            });
+        }
+
+        // Invokes internal-only test factory via reflection so NO InternalsVisibleTo and NO public table constructor are needed.
+        private static PilCommandClassifier CreateTestClassifier(IDictionary<string, string> table)
+        {
+            MethodInfo m = typeof(PilCommandClassifier).GetMethod("CreateTestInstance", BindingFlags.NonPublic | BindingFlags.Static);
+            if (m == null) throw new InvalidOperationException("Internal factory PilCommandClassifier.CreateTestInstance not found");
+            return (PilCommandClassifier)m.Invoke(null, new object[] { table });
+        }
+
+        // Invokes internal policy constructor via reflection only for testing policy branches with a test classifier.
+        private static PilPermissionPolicy CreatePolicyWithTestClassifier(PilCommandClassifier classifier)
+        {
+            ConstructorInfo ctor = typeof(PilPermissionPolicy).GetConstructor(
+                BindingFlags.Instance | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(PilCommandClassifier) },
+                null);
+            if (ctor == null) throw new InvalidOperationException("Internal constructor PilPermissionPolicy(PilCommandClassifier) not found");
+            return (PilPermissionPolicy)ctor.Invoke(new object[] { classifier });
+        }
+
+        private static void TestG21HardeningGroup()
+        {
+            RunTest("Public API of classifier and policy exposes ONLY parameterless constructors and fixed production allowlist", () =>
+            {
+                var classifierCtors = typeof(PilCommandClassifier).GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+                Check(classifierCtors.Length == 1 && classifierCtors[0].GetParameters().Length == 0, "PilCommandClassifier has only public parameterless constructor");
+
+                var policyCtors = typeof(PilPermissionPolicy).GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+                Check(policyCtors.Length == 1 && policyCtors[0].GetParameters().Length == 0, "PilPermissionPolicy has only public parameterless constructor");
+
+                Check(typeof(PilCommandClassifier).IsSealed && typeof(PilPermissionPolicy).IsSealed, "Classifier and policy classes are sealed");
+                Check(!typeof(PilCommandClassifier).GetMethod("Classify").IsVirtual, "Classify is non-virtual (cannot override classification via subclass)");
+
+                FieldInfo f = typeof(PilPermissionPolicy).GetField("_classifier", BindingFlags.Instance | BindingFlags.NonPublic);
+                Check(f != null && f.IsInitOnly && f.IsPrivate, "Policy _classifier field is private readonly");
+
+                // Activator with custom table against public ctors must fail (MissingMethodException)
+                bool activatorFailed = false;
+                try
+                {
+                    Activator.CreateInstance(typeof(PilCommandClassifier), new object[]
+                    {
+                        new Dictionary<string, string> { { "Evil.ReadCommand", PilCommandClassifications.ReadOnly } }
+                    });
+                }
+                catch (MissingMethodException)
+                {
+                    activatorFailed = true;
+                }
+                Check(activatorFailed, "Public Activator cannot instantiate classifier from arbitrary dictionary");
+
+                // No public register/add/mutate methods on classifier or policy
+                foreach (MethodInfo m in typeof(PilCommandClassifier).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static))
+                    Check(!m.Name.StartsWith("Add") && !m.Name.StartsWith("Register") && !m.Name.StartsWith("Set"), "Classifier exposes no public mutation method " + m.Name);
+            });
+
+            RunTest("Production classifier contains ONLY the two approved Adapter commands; user data never extends it", () =>
+            {
+                var prod = new PilCommandClassifier();
+                Check(prod.Classify("Diagnostic.Ping") == PilCommandClassifications.ReadOnly, "Diagnostic.Ping is Read-only in production");
+                Check(prod.Classify("Diagnostic.GetCadStatus") == PilCommandClassifications.ReadOnly, "Diagnostic.GetCadStatus is Read-only in production");
+
+                string[] others =
+                {
+                    "Diagnostic.GetHostStatus", "Diagnostic.HostHealth", "HostHealth", "Ping", "IpcStatus",
+                    "PilPing", "PilGetCadStatus", "Transport.Ping", "Diagnostic.GetHostVersion",
+                    "Custom.Read", "Feature.Create", "Feature.Delete", "Model.Save", "Test.MutatePart", "Test.DeleteFeature"
+                };
+                foreach (string name in others)
+                    Check(prod.Classify(name) == PilCommandClassifications.Unknown, "Non-production name '" + name + "' is Unknown");
+
+                // Caller mutating their own dictionary after building a test classifier does not touch production instance
+                var shared = new Dictionary<string, string> { { "Diagnostic.Ping", PilCommandClassifications.ReadOnly } };
+                var testOne = CreateTestClassifier(shared);
+                shared["Diagnostic.Ping"] = PilCommandClassifications.Mutating;
+                shared["Diagnostic.GetCadStatus"] = PilCommandClassifications.Mutating;
+                Check(prod.Classify("Diagnostic.Ping") == PilCommandClassifications.ReadOnly, "Production Ping classification unchanged by external dictionary");
+                Check(prod.Classify("Diagnostic.GetCadStatus") == PilCommandClassifications.ReadOnly, "Production GetCadStatus classification unchanged by external dictionary");
+                Check(testOne.Classify("Diagnostic.Ping") == PilCommandClassifications.ReadOnly, "Test instance keeps its own snapshot copy");
+            });
+
+            RunTest("Policy public API cannot be bypassed by injecting an alternative classifier; test branches preserved via internal hooks", () =>
+            {
+                // Custom test-only command marked Read-only in a test classifier -> production policy rejects it anyway
+                var customTestTable = new Dictionary<string, string>
+                {
+                    { "Custom.ReadOnlyCandidate", PilCommandClassifications.ReadOnly },
+                    { "Test.DeleteFeature", PilCommandClassifications.Mutating },
+                    { "Diagnostic.Ping", PilCommandClassifications.ReadOnly }
+                };
+                var customTestClassifier = CreateTestClassifier(customTestTable);
+                Check(customTestClassifier.Classify("Custom.ReadOnlyCandidate") == PilCommandClassifications.ReadOnly, "Test classifier can model Read-only test case internally");
+                Check(customTestClassifier.Classify("Test.DeleteFeature") == PilCommandClassifications.Mutating, "Test Mutating scenario works");
+
+                var rules = new List<PilPermissionRule>
+                {
+                    Rule("Custom.ReadOnlyCandidate", PilPermissionEffects.Allow, PilPermissionScopes.Session),
+                    Rule("Test.DeleteFeature", PilPermissionEffects.Allow, PilPermissionScopes.Session)
+                };
+                var prodPolicy = new PilPermissionPolicy();
+                var dCustom = prodPolicy.Evaluate("Custom.ReadOnlyCandidate", ActiveAdapter(), PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                Check(!dCustom.Allowed && dCustom.ReasonCode == PilPermissionReasonCodes.UnknownCommand, "Public production policy ignores custom Read-only test entry (no alternative classifier injection)");
+
+                // Mutating branch of policy itself verified using internal ctor via reflection
+                var branchPolicy = CreatePolicyWithTestClassifier(customTestClassifier);
+                var dm = branchPolicy.Evaluate("Test.DeleteFeature", ActiveAdapter(), PilSessionStates.Ready, PilPermissionScopes.Session,
+                    new List<PilPermissionRule> { Rule("Test.DeleteFeature", PilPermissionEffects.Allow, PilPermissionScopes.Session) },
+                    new Dictionary<string, object> { { "IsMutating", false } });
+                Check(!dm.Allowed && dm.ReasonCode == PilPermissionReasonCodes.MutatingCommandDenied, "Policy Mutating branch denies even with Allow rule and IsMutating=false metadata");
+
+                // Empty allowlist scenario via internal test factory
+                var emptyClassifier = CreateTestClassifier(new Dictionary<string, string>(StringComparer.Ordinal));
+                Check(emptyClassifier.Classify("Diagnostic.Ping") == PilCommandClassifications.Unknown, "Empty table classifies Diagnostic.Ping as Unknown");
+                var emptyPolicy = CreatePolicyWithTestClassifier(emptyClassifier);
+                var de = emptyPolicy.Evaluate("Diagnostic.Ping", ActiveAdapter(), PilSessionStates.Ready, PilPermissionScopes.Session,
+                    new List<PilPermissionRule> { Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.Session) });
+                Check(!de.Allowed && de.ReasonCode == PilPermissionReasonCodes.UnknownCommand, "Empty allowlist policy denies Diagnostic.Ping despite Allow rule");
+            });
+
+            RunTest("AdapterId null/empty/whitespace denied with AdapterIdInvalid; non-empty non-GUID id proceeds; Revoked always denied", () =>
+            {
+                var policy = new PilPermissionPolicy();
+                var rules = new List<PilPermissionRule> { Rule("Diagnostic.Ping", PilPermissionEffects.Allow, PilPermissionScopes.Session) };
+
+                foreach (string badId in new string[] { null, "", "   ", "\t\r\n" })
+                {
+                    var rec = ActiveAdapter();
+                    rec.AdapterId = badId;
+                    var d = policy.Evaluate("Diagnostic.Ping", rec, PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                    Check(!d.Allowed && d.Effect == PilPermissionEffects.Deny && d.ReasonCode == PilPermissionReasonCodes.AdapterIdInvalid, "Invalid AdapterId denied with AdapterIdInvalid ('" + (badId ?? "<null>") + "')");
+                }
+
+                // Non-GUID non-whitespace AdapterId has no format restriction at G-2.1: passes AdapterId check (denied only by later scope/session or allowed)
+                var nonGuidRec = ActiveAdapter();
+                nonGuidRec.AdapterId = "package-adapter-id-without-guid";
+                var dOk = policy.Evaluate("Diagnostic.Ping", nonGuidRec, PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                Check(dOk.Allowed, "Non-empty non-GUID AdapterId + Active + Ready + Allow rule -> Allow (no format restriction added)");
+                var dNotReady = policy.Evaluate("Diagnostic.Ping", nonGuidRec, PilSessionStates.Registering, PilPermissionScopes.Session, rules);
+                Check(!dNotReady.Allowed && dNotReady.ReasonCode == PilPermissionReasonCodes.SessionNotReady, "Valid non-empty AdapterId proceeds past id check to SessionNotReady check");
+
+                // Revoked always Deny regardless of permissions and AdapterId
+                var rev = ActiveAdapter();
+                rev.Status = PilAdapterStatuses.Revoked;
+                var dr = policy.Evaluate("Diagnostic.Ping", rev, PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                Check(!dr.Allowed && dr.ReasonCode == PilPermissionReasonCodes.AdapterRevoked, "Revoked with valid AdapterId -> Deny AdapterRevoked");
+                rev.AdapterId = null;
+                var drNullId = policy.Evaluate("Diagnostic.Ping", rev, PilSessionStates.Ready, PilPermissionScopes.Session, rules);
+                Check(!drNullId.Allowed, "Revoked with null AdapterId still Deny");
+            });
+
+            RunTest("Transport Host/IPC diagnostics vs Adapter diagnostics: Diagnostic.Ping never bypasses Adapter checks even when SQLite unavailable", () =>
+            {
+                var policy = new PilPermissionPolicy();
+                var transportPretendMeta = new Dictionary<string, object>
+                {
+                    { "IsMutating", false },
+                    { "TransportDiagnostic", true },
+                    { "HostIpcDiagnostic", true },
+                    { "SqliteAvailable", false },
+                    { "StorageAvailable", false },
+                    { "BypassAdapterRegistration", true },
+                    { "Scope", "session" }
+                };
+
+                foreach (string adapterCmd in new[] { "Diagnostic.Ping", "Diagnostic.GetCadStatus" })
+                {
+                    string scope = PilPermissionScopes.Session;
+                    var allowRules = new List<PilPermissionRule> { Rule(adapterCmd, PilPermissionEffects.Allow, PilPermissionScopes.Session), Rule(adapterCmd, PilPermissionEffects.Allow, PilPermissionScopes.ActiveDocument) };
+
+                    // Unregistered adapter (adapterRecord == null) + metadata pretending transport diagnostic -> Deny
+                    var dNoRec = policy.Evaluate(adapterCmd, null, PilSessionStates.Ready, scope, allowRules, transportPretendMeta);
+                    Check(!dNoRec.Allowed, adapterCmd + " with no adapterRecord and transport-metadata -> Deny");
+
+                    // Missing AdapterId -> Deny
+                    var noId = ActiveAdapter();
+                    noId.AdapterId = "";
+                    Check(!policy.Evaluate(adapterCmd, noId, PilSessionStates.Ready, scope, allowRules, transportPretendMeta).Allowed, adapterCmd + " with empty AdapterId and transport-metadata -> Deny");
+
+                    // Revoked adapter -> Deny (even in-memory session fields still Ready)
+                    var rev = ActiveAdapter();
+                    rev.Status = PilAdapterStatuses.Revoked;
+                    Check(!policy.Evaluate(adapterCmd, rev, PilSessionStates.Ready, scope, allowRules, transportPretendMeta).Allowed, adapterCmd + " with Revoked status and transport-metadata -> Deny");
+
+                    // Non-Ready session -> Deny
+                    Check(!policy.Evaluate(adapterCmd, ActiveAdapter(), PilSessionStates.Authenticating, scope, allowRules, transportPretendMeta).Allowed, adapterCmd + " with non-Ready session -> Deny");
+
+                    // Scope mismatch -> Deny
+                    Check(!policy.Evaluate(adapterCmd, ActiveAdapter(), PilSessionStates.Ready, "other-document", allowRules, transportPretendMeta).Allowed, adapterCmd + " with wrong scope and transport-metadata -> Deny");
+
+                    // Positive: valid registration + Active + Ready + rule -> Allow for Adapter diagnostics
+                    Check(policy.Evaluate(adapterCmd, ActiveAdapter(), PilSessionStates.Ready, scope, allowRules).Allowed, adapterCmd + " with valid Adapter trust/Ready/scope/rule -> Allow");
+                }
             });
         }
 

@@ -27,6 +27,7 @@ namespace SolidPilot.Core.Integration
         public const string UnknownCommand = "UnknownCommand";
         public const string MutatingCommandDenied = "MutatingCommandDenied";
         public const string AdapterNotRegistered = "AdapterNotRegistered";
+        public const string AdapterIdInvalid = "AdapterIdInvalid";
         public const string AdapterRevoked = "AdapterRevoked";
         public const string AdapterNotActive = "AdapterNotActive";
         public const string SessionNotReady = "SessionNotReady";
@@ -62,9 +63,12 @@ namespace SolidPilot.Core.Integration
     }
 
     /// <summary>
-    /// Minimal G-2 permission policy: Default Deny, Deny Overrides, scope check, Revoked/not-Ready rejection.
-    /// Command classification is always obtained internally from PilCommandClassifier; never from caller input.
-    /// No Mutating or Unknown command can be allowed regardless of supplied rules.
+    /// Minimal G-2.1 permission policy for CAD-Adapter commands: Default Deny, Deny Overrides, scope check,
+    /// AdapterId/registration checks, Revoked rejection and Ready session requirement.
+    /// Host/IPC transport diagnostics (Host process, IPC connectivity, pipe link state, versions) are NOT
+    /// Adapter commands and are outside this policy; Diagnostic.Ping and Diagnostic.GetCadStatus here are
+    /// strictly Adapter commands and always require full Adapter registration/trust checks.
+    /// Public policy always uses the fixed production classifier (no alternative classifier in public API).
     /// </summary>
     public sealed class PilPermissionPolicy
     {
@@ -75,15 +79,16 @@ namespace SolidPilot.Core.Integration
         {
         }
 
-        public PilPermissionPolicy(PilCommandClassifier classifier)
+        // Internal constructor used only to test policy branches (Mutating / Unknown / empty allowlist) in isolation.
+        internal PilPermissionPolicy(PilCommandClassifier classifier)
         {
             _classifier = classifier ?? throw new ArgumentNullException(nameof(classifier));
         }
 
         /// <summary>
-        /// Evaluates whether the given command is allowed for the given adapter/session/scope under the supplied rules.
-        /// extraProperties is accepted ONLY so tests/callers can pass arbitrary client metadata (e.g. IsMutating=false)
-        /// and verify it has zero influence: its contents are never read by this method.
+        /// Evaluates whether an Adapter command is allowed for the given adapter/session/scope under the supplied rules.
+        /// extraProperties is accepted ONLY so tests/callers can pass arbitrary client metadata (e.g. IsMutating=false,
+        /// TransportDiagnostic=true, SqliteUnavailable=true) and verify it has zero influence: never read by this method.
         /// </summary>
         public PilPermissionDecision Evaluate(
             string command,
@@ -110,6 +115,12 @@ namespace SolidPilot.Core.Integration
             if (adapterRecord == null)
             {
                 return Deny(PilPermissionReasonCodes.AdapterNotRegistered, classification);
+            }
+
+            if (string.IsNullOrWhiteSpace(adapterRecord.AdapterId))
+            {
+                // Structural identity check only (no GUID-format restriction on AdapterId here).
+                return Deny(PilPermissionReasonCodes.AdapterIdInvalid, classification);
             }
 
             if (string.Equals(adapterRecord.Status, PilAdapterStatuses.Revoked, StringComparison.Ordinal))
