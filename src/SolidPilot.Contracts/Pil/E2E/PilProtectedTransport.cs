@@ -4,10 +4,8 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using SolidPilot.Contracts.Pil;
 
-namespace SolidPilot.ApplicationHost.Integration
+namespace SolidPilot.Contracts.Pil.E2E
 {
     public static class PilEndToEndDirections
     {
@@ -22,7 +20,9 @@ namespace SolidPilot.ApplicationHost.Integration
     }
 
     /// <summary>
-    /// Bridge-specific protected transport envelope (NOT IpcEnvelope; never alters UI IPC or Contracts).
+    /// Bridge-specific protected transport envelope (NOT IpcEnvelope; never alters UI IPC or envelope serialization).
+    /// Wire DataContract namespace and member Order/names are unchanged: moving this type to SolidPilot.Contracts
+    /// (CLR namespace SolidPilot.Contracts.Pil.E2E, assembly SolidPilot.Contracts) does NOT change serialized JSON bytes.
     /// Carried on pipe via transport length-prefix IpcFraming. Bridge relays its exact bytes unchanged.
     /// Every post-handshake working message between Host and AddIn travels inside this envelope.
     /// </summary>
@@ -193,6 +193,8 @@ namespace SolidPilot.ApplicationHost.Integration
     /// </summary>
     public sealed class PilEndToEndEndpoint
     {
+        private const int MaxJsonDepth = 64; // matches System.Text.Json default MaxDepth = 64
+
         private readonly byte[] _sendKey;
         private readonly byte[] _receiveKey;
         private readonly string _sendDirection;
@@ -280,7 +282,7 @@ namespace SolidPilot.ApplicationHost.Integration
             catch (Exception) { return Reject(PilErrorCodes.AuthFailed); }
 
             byte[] expectedMac = PilProtectedFrameCodec.ComputeMacBytes(_receiveKey, frame);
-            if (!CryptographicOperations.FixedTimeEquals(expectedMac, macBytes))
+            if (!PilCryptoPrimitives.FixedTimeEquals(expectedMac, macBytes))
             {
                 // Counter remains unchanged.
                 return Reject(PilErrorCodes.AuthFailed);
@@ -317,26 +319,83 @@ namespace SolidPilot.ApplicationHost.Integration
             return new PilInboundVerificationResult { Accepted = false, ErrorCode = errorCode };
         }
 
+        /// <summary>
+        /// BCL-only equivalent of previous System.Text.Json TryGetProperty("OperationId") lookup:
+        /// - only top-level object property named "OperationId" (after JSON string unescaping of the key) is considered;
+        /// - last duplicate key wins (System.Text.Json TryGetProperty semantics); if its value is not a string, returns null;
+        /// - nested properties named "OperationId" are ignored; non-object root, malformed JSON, trailing tokens or depth &gt; 64 return null.
+        /// Uses ONLY System/StringBuilder (netstandard2.0 / .NET Framework 4.8 BCL) — no System.Text.Json package.
+        /// </summary>
         public static string ExtractOperationId(string payloadJson)
         {
             if (string.IsNullOrWhiteSpace(payloadJson)) return null;
             try
             {
-                using (var doc = JsonDocument.Parse(payloadJson))
+                int pos = 0;
+                SkipWhitespace(payloadJson, ref pos);
+                if (pos >= payloadJson.Length || payloadJson[pos] != '{') return null;
+                pos++;
+
+                bool found = false;
+                string result = null;
+
+                SkipWhitespace(payloadJson, ref pos);
+                if (pos < payloadJson.Length && payloadJson[pos] == '}')
                 {
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object
-                        && doc.RootElement.TryGetProperty("OperationId", out JsonElement el)
-                        && el.ValueKind == JsonValueKind.String)
+                    pos++;
+                }
+                else
+                {
+                    while (true)
                     {
-                        return el.GetString();
+                        SkipWhitespace(payloadJson, ref pos);
+                        string key;
+                        if (!TryReadJsonString(payloadJson, ref pos, out key)) return null;
+
+                        SkipWhitespace(payloadJson, ref pos);
+                        if (pos >= payloadJson.Length || payloadJson[pos] != ':') return null;
+                        pos++;
+                        SkipWhitespace(payloadJson, ref pos);
+                        if (pos >= payloadJson.Length) return null;
+
+                        bool isStringValue = false;
+                        string stringValue = null;
+                        if (payloadJson[pos] == '"')
+                        {
+                            if (!TryReadJsonString(payloadJson, ref pos, out stringValue)) return null;
+                            isStringValue = true;
+                        }
+                        else
+                        {
+                            if (!SkipJsonValue(payloadJson, ref pos, 1)) return null;
+                        }
+
+                        if (string.Equals(key, "OperationId", StringComparison.Ordinal))
+                        {
+                            found = true;
+                            result = isStringValue ? stringValue : null; // last definition wins, even if non-string
+                        }
+
+                        SkipWhitespace(payloadJson, ref pos);
+                        if (pos >= payloadJson.Length) return null;
+                        if (payloadJson[pos] == '}')
+                        {
+                            pos++;
+                            break;
+                        }
+                        if (payloadJson[pos] != ',') return null;
+                        pos++;
                     }
                 }
+
+                SkipWhitespace(payloadJson, ref pos);
+                if (pos != payloadJson.Length) return null; // trailing tokens rejected like JsonDocument.Parse
+                return found ? result : null;
             }
             catch
             {
-                // Inner GetPayload<T> validates payload JSON strictly after MAC/sequence anyway.
+                return null;
             }
-            return null;
         }
 
         public static string SerializeInnerDto<T>(T dto)
@@ -347,6 +406,182 @@ namespace SolidPilot.ApplicationHost.Integration
                 ser.WriteObject(ms, dto);
                 return new UTF8Encoding(false).GetString(ms.ToArray());
             }
+        }
+
+        private static void SkipWhitespace(string s, ref int pos)
+        {
+            while (pos < s.Length)
+            {
+                char c = s[pos];
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') pos++;
+                else break;
+            }
+        }
+
+        private static bool TryReadJsonString(string s, ref int pos, out string value)
+        {
+            value = null;
+            if (pos >= s.Length || s[pos] != '"') return false;
+            pos++;
+            var sb = new StringBuilder();
+
+            while (pos < s.Length)
+            {
+                char c = s[pos++];
+                if (c == '"')
+                {
+                    value = sb.ToString();
+                    return true;
+                }
+                if (c < 0x20) return false; // unescaped control character invalid in JSON string
+
+                if (c != '\\')
+                {
+                    sb.Append(c);
+                    continue;
+                }
+
+                if (pos >= s.Length) return false;
+                char esc = s[pos++];
+                switch (esc)
+                {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'u':
+                        if (pos + 4 > s.Length) return false;
+                        int code = 0;
+                        for (int i = 0; i < 4; i++)
+                        {
+                            int hex = HexValue(s[pos++]);
+                            if (hex < 0) return false;
+                            code = (code << 4) | hex;
+                        }
+                        sb.Append((char)code);
+                        break;
+                    default:
+                        return false;
+                }
+            }
+            return false;
+        }
+
+        private static int HexValue(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        }
+
+        private static bool SkipJsonValue(string s, ref int pos, int depth)
+        {
+            if (depth > MaxJsonDepth || pos >= s.Length) return false;
+
+            char c = s[pos];
+            if (c == '"') return TryReadJsonString(s, ref pos, out _);
+
+            if (c == '{')
+            {
+                pos++;
+                SkipWhitespace(s, ref pos);
+                if (pos < s.Length && s[pos] == '}') { pos++; return true; }
+                while (true)
+                {
+                    SkipWhitespace(s, ref pos);
+                    string ignoredKey;
+                    if (!TryReadJsonString(s, ref pos, out ignoredKey)) return false;
+                    SkipWhitespace(s, ref pos);
+                    if (pos >= s.Length || s[pos] != ':') return false;
+                    pos++;
+                    SkipWhitespace(s, ref pos);
+                    if (!SkipJsonValue(s, ref pos, depth + 1)) return false;
+                    SkipWhitespace(s, ref pos);
+                    if (pos >= s.Length) return false;
+                    if (s[pos] == '}') { pos++; return true; }
+                    if (s[pos] != ',') return false;
+                    pos++;
+                }
+            }
+
+            if (c == '[')
+            {
+                pos++;
+                SkipWhitespace(s, ref pos);
+                if (pos < s.Length && s[pos] == ']') { pos++; return true; }
+                while (true)
+                {
+                    SkipWhitespace(s, ref pos);
+                    if (!SkipJsonValue(s, ref pos, depth + 1)) return false;
+                    SkipWhitespace(s, ref pos);
+                    if (pos >= s.Length) return false;
+                    if (s[pos] == ']') { pos++; return true; }
+                    if (s[pos] != ',') return false;
+                    pos++;
+                }
+            }
+
+            if (MatchesLiteral(s, ref pos, "true")) return true;
+            if (MatchesLiteral(s, ref pos, "false")) return true;
+            if (MatchesLiteral(s, ref pos, "null")) return true;
+
+            return SkipJsonNumber(s, ref pos);
+        }
+
+        private static bool MatchesLiteral(string s, ref int pos, string literal)
+        {
+            if (pos + literal.Length > s.Length) return false;
+            for (int i = 0; i < literal.Length; i++)
+            {
+                if (s[pos + i] != literal[i]) return false;
+            }
+            pos += literal.Length;
+            return true;
+        }
+
+        private static bool SkipJsonNumber(string s, ref int pos)
+        {
+            int start = pos;
+            if (pos < s.Length && s[pos] == '-') pos++;
+            if (pos >= s.Length) return false;
+
+            if (s[pos] == '0')
+            {
+                pos++;
+                if (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') return false; // leading zero invalid
+            }
+            else if (s[pos] >= '1' && s[pos] <= '9')
+            {
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (pos < s.Length && s[pos] == '.')
+            {
+                pos++;
+                int fracStart = pos;
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+                if (pos == fracStart) return false;
+            }
+
+            if (pos < s.Length && (s[pos] == 'e' || s[pos] == 'E'))
+            {
+                pos++;
+                if (pos < s.Length && (s[pos] == '+' || s[pos] == '-')) pos++;
+                int expStart = pos;
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+                if (pos == expStart) return false;
+            }
+
+            return pos > start;
         }
     }
 }

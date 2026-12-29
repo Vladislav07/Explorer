@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using SolidPilot.Contracts.Pil;
+using SolidPilot.Contracts.Pil.E2E;
 
 namespace SolidPilot.ApplicationHost.Integration
 {

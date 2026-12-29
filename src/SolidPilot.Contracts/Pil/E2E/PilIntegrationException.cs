@@ -1,6 +1,6 @@
 using System;
 
-namespace SolidPilot.ApplicationHost.Integration
+namespace SolidPilot.Contracts.Pil.E2E
 {
     /// <summary>
     /// Minimal integration exception with a machine-readable Code (modeled on ConversationPersistenceException)

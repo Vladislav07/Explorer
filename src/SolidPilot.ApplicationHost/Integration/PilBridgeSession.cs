@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using SolidPilot.ApplicationHost.Integration;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Contracts.Pil;
+using SolidPilot.Contracts.Pil.E2E;
 using SolidPilot.Core.Integration;
 using CoreOpStatus = SolidPilot.Core.Integration.PilOperationStatuses;
 using PilOperationStatuses = SolidPilot.Contracts.Pil.PilOperationStatuses;
@@ -15,108 +16,17 @@ namespace SolidPilot.ApplicationHost.Integration
 {
     public sealed class PilBridgeSessionOptions
     {
+        public const int DefaultRegistrationTimeoutSeconds = 30;
+
         public TimeSpan PreAuthTimeout { get; set; } = TimeSpan.FromSeconds(PilProtocol.PreAuthTimeoutSeconds);
+
+        // Approved F-MAJ-01 decision: max wait after Authenticated for AdapterRegistration is 30 seconds.
+        public TimeSpan RegistrationTimeout { get; set; } = TimeSpan.FromSeconds(DefaultRegistrationTimeoutSeconds);
+
         public TimeSpan WriteTimeout { get; set; } = TimeSpan.FromSeconds(5);
         public TimeSpan OperationTimeout { get; set; } = TimeSpan.FromSeconds(PilProtocol.DefaultCommandTimeoutSeconds);
         public bool TestOnlyMode { get; set; }
         public List<PilPermissionRule> PermissionRules { get; set; } = new List<PilPermissionRule>();
-    }
-
-    /// <summary>
-    /// Strict monotonic 64-bit sequence counter guard for the session strict-sequence model.
-    /// Inbound peer sequence and local outbound sequence are tracked separately for each direction.
-    /// A repeated or smaller inbound sequence is rejected atomically (never applied).
-    /// </summary>
-    public sealed class PilSessionSequenceGuard
-    {
-        // Strict boundary: the last sequence value allowed as an ordinary working frame is (long.MaxValue - 1).
-        // Boundary value long.MaxValue is NEVER dispatched (inbound) and NEVER emitted (outbound): it means exhaustion -> session refusal.
-        public const long MaxNormalSequence = long.MaxValue - 1;
-
-        private readonly object _gate = new object();
-        private long _lastInboundSequence; // starts at 0; first valid sequence is 1
-        private long _nextOutboundSequence; // incremented to produce next outbound sequence starting at 1
-        private bool _inboundExhausted;
-        private bool _outboundExhausted;
-
-        public string Direction { get; }
-
-        public PilSessionSequenceGuard(string direction)
-        {
-            Direction = direction ?? throw new ArgumentNullException(nameof(direction));
-        }
-
-        public long LastInboundSequence
-        {
-            get { lock (_gate) return _lastInboundSequence; }
-        }
-
-        public long LastOutboundSequence
-        {
-            get { lock (_gate) return _nextOutboundSequence; }
-        }
-
-        public bool IsInboundExhausted
-        {
-            get { lock (_gate) return _inboundExhausted; }
-        }
-
-        public bool IsOutboundExhausted
-        {
-            get { lock (_gate) return _outboundExhausted; }
-        }
-
-        /// <summary>
-        /// Atomic check-and-update AFTER MAC verification. Repeated or smaller sequences are rejected without mutation.
-        /// Boundary sequence long.MaxValue is REFUSED as an ordinary working frame: marks _inboundExhausted and returns false
-        /// WITHOUT processing it as a normal value (caller must refuse/close the session without dispatch).
-        /// </summary>
-        public bool TryAcceptInbound(long sequence)
-        {
-            lock (_gate)
-            {
-                if (_inboundExhausted)
-                    return false;
-
-                if (sequence == long.MaxValue)
-                {
-                    _inboundExhausted = true;
-                    return false; // boundary frame not accepted for ordinary dispatch
-                }
-
-                if (sequence <= 0 || sequence > MaxNormalSequence || sequence <= _lastInboundSequence)
-                    return false;
-
-                _lastInboundSequence = sequence;
-                return true;
-            }
-        }
-
-        public bool TryNextOutbound(out long sequence)
-        {
-            lock (_gate)
-            {
-                // Symmetric rule with inbound: never emit boundary long.MaxValue or overflow. Refuse before boundary.
-                if (_outboundExhausted || _nextOutboundSequence >= MaxNormalSequence)
-                {
-                    _outboundExhausted = true;
-                    sequence = 0;
-                    return false;
-                }
-
-                _nextOutboundSequence++;
-                sequence = _nextOutboundSequence; // max emitted is MaxNormalSequence (long.MaxValue - 1)
-                return true;
-            }
-        }
-
-        public long NextOutbound()
-        {
-            long s;
-            if (!TryNextOutbound(out s))
-                throw new PilIntegrationException(PilIntegrationErrorCodes.SequenceExhausted, "Outbound sequence counter exhausted.");
-            return s;
-        }
     }
 
     /// <summary>
@@ -171,6 +81,7 @@ namespace SolidPilot.ApplicationHost.Integration
         private string _handshakeContextId;
         private PilEndToEndEndpoint _endToEnd;
         private CancellationToken _hostShutdownToken;
+        private CancellationTokenSource _registrationCts;
 
         public string SessionState { get { return Volatile.Read(ref _state); } private set { Volatile.Write(ref _state, value); } }
         public string HostSessionId { get; }
@@ -216,13 +127,30 @@ namespace SolidPilot.ApplicationHost.Integration
             _hostShutdownToken = hostShutdownToken;
             CancellationTokenSource preAuthCts = CancellationTokenSource.CreateLinkedTokenSource(hostShutdownToken);
             preAuthCts.CancelAfter(_options.PreAuthTimeout);
+            CancellationTokenSource registrationCts = null;
+            TimeSpan registrationTimeout = _options.RegistrationTimeout > TimeSpan.Zero
+                ? _options.RegistrationTimeout
+                : TimeSpan.FromSeconds(PilBridgeSessionOptions.DefaultRegistrationTimeoutSeconds);
             int handshakeStep = 0; // 0 = expect PilHello, 1 = expect PilAuthResponse
 
             try
             {
                 while (!hostShutdownToken.IsCancellationRequested)
                 {
-                    CancellationToken readToken = SessionState == PilConnectionStates.PreAuth ? preAuthCts.Token : hostShutdownToken;
+                    CancellationToken readToken;
+                    if (SessionState == PilConnectionStates.PreAuth)
+                    {
+                        readToken = preAuthCts.Token;
+                    }
+                    else if (SessionState == PilConnectionStates.Authenticated && registrationCts != null)
+                    {
+                        readToken = registrationCts.Token;
+                    }
+                    else
+                    {
+                        readToken = hostShutdownToken;
+                    }
+
                     byte[] frameBytes;
                     try
                     {
@@ -231,6 +159,16 @@ namespace SolidPilot.ApplicationHost.Integration
                     catch (OperationCanceledException) when (hostShutdownToken.IsCancellationRequested)
                     {
                         LastDisconnectReason = "HostShutdown";
+                        break;
+                    }
+                    catch (OperationCanceledException) when (!hostShutdownToken.IsCancellationRequested
+                        && registrationCts != null && registrationCts.IsCancellationRequested
+                        && SessionState == PilConnectionStates.Authenticated)
+                    {
+                        LastErrorCode = PilErrorCodes.OperationTimeout;
+                        LastDisconnectReason = "RegistrationTimeout";
+                        SessionState = PilConnectionStates.Disconnected;
+                        await TrySendErrorAsync(PilErrorCodes.OperationTimeout, "Adapter registration timed out.").ConfigureAwait(false);
                         break;
                     }
                     catch (OperationCanceledException) when (!hostShutdownToken.IsCancellationRequested)
@@ -261,6 +199,21 @@ namespace SolidPilot.ApplicationHost.Integration
                     if (frameBytes == null)
                     {
                         LastDisconnectReason = "EOF";
+                        break;
+                    }
+
+                    // Registration arriving concurrently with the 30 s deadline must never register a timed-out session.
+                    if (SessionState == PilConnectionStates.Authenticated && registrationCts != null && registrationCts.IsCancellationRequested)
+                    {
+                        if (hostShutdownToken.IsCancellationRequested)
+                        {
+                            LastDisconnectReason = "HostShutdown";
+                            break;
+                        }
+                        LastErrorCode = PilErrorCodes.OperationTimeout;
+                        LastDisconnectReason = "RegistrationTimeout";
+                        SessionState = PilConnectionStates.Disconnected;
+                        await TrySendErrorAsync(PilErrorCodes.OperationTimeout, "Adapter registration timed out.").ConfigureAwait(false);
                         break;
                     }
 
@@ -299,6 +252,13 @@ namespace SolidPilot.ApplicationHost.Integration
                         }
 
                         if (!keepGoing) break;
+
+                        if (SessionState == PilConnectionStates.Authenticated && registrationCts == null)
+                        {
+                            registrationCts = CancellationTokenSource.CreateLinkedTokenSource(hostShutdownToken);
+                            registrationCts.CancelAfter(registrationTimeout);
+                            _registrationCts = registrationCts;
+                        }
                     }
                     else if (SessionState == PilConnectionStates.Authenticated || SessionState == PilConnectionStates.Registering || SessionState == PilConnectionStates.Ready)
                     {
@@ -343,6 +303,11 @@ namespace SolidPilot.ApplicationHost.Integration
 
                         bool keepGoing = await HandleAuthenticatedMessageAsync(inner).ConfigureAwait(false);
                         if (!keepGoing) break;
+
+                        if (SessionState != PilConnectionStates.Authenticated && registrationCts != null)
+                        {
+                            try { registrationCts.CancelAfter(Timeout.InfiniteTimeSpan); } catch (ObjectDisposedException) { }
+                        }
                     }
                     else
                     {
@@ -353,6 +318,12 @@ namespace SolidPilot.ApplicationHost.Integration
             catch (OperationCanceledException) when (hostShutdownToken.IsCancellationRequested)
             {
                 LastDisconnectReason = "HostShutdown";
+            }
+            catch (OperationCanceledException) when (registrationCts != null && registrationCts.IsCancellationRequested
+                && SessionState == PilConnectionStates.Authenticated)
+            {
+                LastErrorCode = PilErrorCodes.OperationTimeout;
+                LastDisconnectReason = "RegistrationTimeout";
             }
             catch (IOException)
             {
@@ -378,6 +349,7 @@ namespace SolidPilot.ApplicationHost.Integration
             {
                 TerminateSession(LastDisconnectReason ?? "SessionEnded");
                 preAuthCts.Dispose();
+                if (registrationCts != null) registrationCts.Dispose();
                 try { _stream.Dispose(); } catch { }
             }
         }
@@ -574,6 +546,11 @@ namespace SolidPilot.ApplicationHost.Integration
                 return false;
             }
 
+            if (_registrationCts != null && _registrationCts.IsCancellationRequested)
+            {
+                return await RefuseRegistrationTimeoutOrShutdownAsync(_hello.AdapterId).ConfigureAwait(false);
+            }
+
             AdapterRegistrationPayload reg;
             try { reg = PilMessageCodec.GetPayload<AdapterRegistrationPayload>(env); }
             catch (IpcProtocolException pex)
@@ -640,6 +617,17 @@ namespace SolidPilot.ApplicationHost.Integration
                 return false;
             }
 
+            // Atomic handoff with the registration timer on the single session loop thread:
+            // disarm future expiry first, then check whether cancellation/deadline already fired.
+            if (_registrationCts != null)
+            {
+                try { _registrationCts.CancelAfter(Timeout.InfiniteTimeSpan); } catch (ObjectDisposedException) { }
+                if (_registrationCts.IsCancellationRequested)
+                {
+                    return await RefuseRegistrationTimeoutOrShutdownAsync(reg.AdapterId).ConfigureAwait(false);
+                }
+            }
+
             SessionState = PilConnectionStates.Ready;
             await SendEnvelopeAsync(PilMessageCodec.Create(PilMessageTypes.AdapterRegistrationResult, env.RequestId,
                 new AdapterRegistrationResultPayload
@@ -651,6 +639,27 @@ namespace SolidPilot.ApplicationHost.Integration
                     HostSessionId = HostSessionId
                 }), CancellationToken.None).ConfigureAwait(false);
             return true;
+        }
+
+        private async Task<bool> RefuseRegistrationTimeoutOrShutdownAsync(string adapterId)
+        {
+            bool hostClosing = _hostShutdownToken.IsCancellationRequested;
+            SessionState = PilConnectionStates.Disconnected;
+
+            if (hostClosing)
+            {
+                // Simultaneous registration arrival + Host shutdown: session closes immediately without Ready, never delayed by timer.
+                LastDisconnectReason = "HostShutdown";
+                return false;
+            }
+
+            LastErrorCode = PilErrorCodes.OperationTimeout;
+            LastDisconnectReason = "RegistrationTimeout";
+            string effectiveAdapterId = string.IsNullOrWhiteSpace(adapterId)
+                ? (_hello != null ? _hello.AdapterId : null)
+                : adapterId;
+            await TrySendRegistrationResultAsync(false, effectiveAdapterId, PilErrorCodes.OperationTimeout, "Adapter registration deadline expired.").ConfigureAwait(false);
+            return false;
         }
 
         private static bool CapabilitiesAllowed(List<string> capabilities)

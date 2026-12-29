@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using SolidPilot.Contracts.Pil;
+using SolidPilot.Contracts.Pil.E2E;
 
 namespace SolidPilot.ApplicationHost.Integration
 {
@@ -17,9 +19,13 @@ namespace SolidPilot.ApplicationHost.Integration
     }
 
     /// <summary>
-    /// Dedicated Named Pipe server on the Host side for leg T1 (Host <-> Bridge).
+    /// Dedicated Named Pipe server on the Host side for leg T1 (Host &lt;-&gt; Bridge).
     /// Separate from UI IpcServer; uses PipeOptions.CurrentUserOnly and a sequential single-instance accept loop
     /// (maxNumberOfServerInstances = 1). Bounded pipe creation retries on busy name so chat UI is never stalled.
+    /// Approved V1 model (F-MAJ-02): STRICTLY SEQUENTIAL single active connection — a new connection NEVER evicts
+    /// or replaces a live session (even for the same AdapterId); the next connection is accepted only after the previous
+    /// session terminated or its pipe loss was detected. No per-AdapterId session registry and no session eviction exist
+    /// (this supersedes older R-09 displacement wording; governing docs are not edited here).
     /// Does NOT handle UI HostShutdownRequest, KIMI or chat commands — PilBridgeSession enforces PIL envelope validation.
     /// </summary>
     public sealed class PilBridgeServer

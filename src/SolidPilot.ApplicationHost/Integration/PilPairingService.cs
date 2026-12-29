@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using SolidPilot.Contracts.Pil;
+using SolidPilot.Contracts.Pil.E2E;
 
 namespace SolidPilot.ApplicationHost.Integration
 {
