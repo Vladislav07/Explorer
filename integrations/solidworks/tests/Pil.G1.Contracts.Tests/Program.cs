@@ -26,13 +26,14 @@ using PilOperationStatuses = SolidPilot.Contracts.Pil.PilOperationStatuses;
 
 namespace Pil.G1.Contracts.Tests
 {
-    internal static class Program
+    internal static partial class Program
     {
         private static readonly UTF8Encoding StrictUtf8NoBom = new UTF8Encoding(false, true);
         private static readonly List<string> Failures = new List<string>();
         private static int _passedCount;
         private static int _failedCount;
         private static string _currentGroup = "";
+        private static string _groupPrefixFilter;
 
         private const string RichText =
             "Кириллица \"кавычки\" и 'апостроф'\nСтрока LF\r\nСтрока CRLF\tТабуляция\\Путь\\Файл <> & % @ # $ ^ { } [ ] / ; += | ~ ! ?" +
@@ -47,6 +48,12 @@ namespace Pil.G1.Contracts.Tests
             if (args != null && args.Contains("--host-pipe"))
             {
                 return RunBridgeStubAsync(args).GetAwaiter().GetResult();
+            }
+
+            // Optional debugging filter (default null -> all groups run unchanged). Final user-DB check below always runs.
+            for (int ai = 0; args != null && ai + 1 < args.Length; ai++)
+            {
+                if (string.Equals(args[ai], "--group-prefix", StringComparison.Ordinal)) { _groupPrefixFilter = args[ai + 1]; break; }
             }
 
             // G-3 DB safety guard: set SOLIDPILOT_DB_PATH to a brand-new temp file BEFORE any DB code runs,
@@ -87,6 +94,9 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("24. G-4.3 F-MAJ-01 AdapterRegistration timeout (30s default, expiry, boundary, shutdown, reconnect, late)", TestG43RegistrationTimeoutGroup);
             RunGroup("25. G-4.3 F-MAJ-02 Strict serial single connection, no eviction, same AdapterId reconnect after close", TestG43SerialConnectionGroup);
             RunGroup("26. G-4.3 F-MAJ-03 Shared E2E code in Contracts netstandard2.0, vectors, wire format and BCL parity", TestG43SharedContractsE2eGroup);
+            RunGroup("27. G-5 External Bridge isolation, publish purity, byte-transparent relay and routing whitelist", TestG5ExternalBridgeIsolationAndTransportGroup);
+            RunGroup("28. G-5 End-to-end handshake and protected transport through external Bridge (incl. child Host) and F-MIN-01", TestG5EndToEndHandshakeAndFMin01Group);
+            RunGroup("29. G-5 F-MIN-02 Suspended/loss, PilCancelOperation, PilLinkEvent, T2/T1 loss and abrupt Bridge crash lifecycle", TestG5LossCancelCrashAndFMin02Group);
 
             // Restore environment and verify the user's real DB (if any) was never modified.
             Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);
@@ -117,6 +127,7 @@ namespace Pil.G1.Contracts.Tests
 
         private static void RunGroup(string name, Action groupBody)
         {
+            if (!string.IsNullOrEmpty(_groupPrefixFilter) && !name.StartsWith(_groupPrefixFilter, StringComparison.Ordinal)) return;
             _currentGroup = name;
             int beforeP = _passedCount;
             int beforeF = _failedCount;

@@ -94,6 +94,7 @@ namespace SolidPilot.ApplicationHost.Integration
         public string BridgeInstanceId => _hello != null ? _hello.BridgeInstanceId : null;
         public int ClientProcessId { get; internal set; }
         public int CommandDispatchCount => Volatile.Read(ref _commandDispatchCount);
+        public int ActivePendingOperationCount => _pendingOperations.Count;
         public int InterruptedOperationCount => Volatile.Read(ref _interruptedOperationCount);
         public bool IsTerminated => Volatile.Read(ref _terminated) == 1;
 
@@ -732,6 +733,42 @@ namespace SolidPilot.ApplicationHost.Integration
         public Task<PilSessionCommandResult> PingBridgeAsync(string message, CancellationToken callerToken)
         {
             return ExecutePingAsync(message, callerToken);
+        }
+
+        /// <summary>
+        /// G-5 wire cancellation of an active in-memory operation: sends PilCancelOperation Host -> Bridge -> AddIn
+        /// (wrapped into PilProtectedFrame by SendEnvelopeAsync). Local pending status is left to the peer Cancelled
+        /// response (or Interrupted on link loss) via existing Core transition rules. Never retries automatically.
+        /// </summary>
+        public async Task<bool> CancelOperationAsync(string operationId, string reason, CancellationToken callerToken)
+        {
+            if (string.IsNullOrWhiteSpace(operationId)) throw new ArgumentException("OperationId is required.", nameof(operationId));
+            if (!string.Equals(SessionState, PilConnectionStates.Ready, StringComparison.Ordinal)) return false;
+
+            bool foundActive = false;
+            foreach (KeyValuePair<string, PendingOperation> kv in _pendingOperations)
+            {
+                PendingOperation p = kv.Value;
+                if (p != null && string.Equals(p.State.OperationId, operationId, StringComparison.Ordinal)
+                    && !PilSessionOperationRules.IsTerminal(p.State.Status))
+                {
+                    foundActive = true;
+                    break;
+                }
+            }
+            if (!foundActive) return false;
+
+            var env = PilMessageCodec.Create(PilMessageTypes.PilCancelOperation, Guid.NewGuid().ToString("N"),
+                new PilCancelOperationPayload { OperationId = operationId, Reason = reason });
+            try
+            {
+                await SendEnvelopeAsync(env, callerToken).ConfigureAwait(false);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private async Task<PilSessionCommandResult> ExecuteDiagnosticAsync(string messageType, bool includeActiveDocument, CancellationToken callerToken)
