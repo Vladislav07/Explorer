@@ -1,0 +1,277 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using SolidPilot.Contracts.Pil;
+
+namespace SolidPilot.Pil.SolidWorksAddIn
+{
+    /// <summary>
+    /// Lifecycle and orchestration of production AddIn (created by SwAddinEntry on COM path or directly on STA in offline tests).
+    /// Owns AddInSessionState, AddInStaDispatcher (created on caller's STA thread) and AddInPipeServer (T2 pipe server).
+    /// Stop() stops pipe loop bounded by closing streams (<= ~2 s internal bound, target <= 3 s) and cancels active work tokens.
+    /// Never touches Windows Credential Manager, SQLite, registry or SOLIDWORKS process lifetime.
+    /// </summary>
+    public sealed class AddInRuntimeController : IDisposable
+    {
+        private static int _assemblyResolveRegistered;
+        private readonly string _pipeName;
+        private readonly object _lifecycleGate = new object();
+
+        private AddInStaDispatcher _dispatcher;
+        private ICadStatusSource _source;
+        private int _started;
+        private int _stopped;
+
+        public AddInSessionState Session { get; }
+        public AddInPipeServer PipeServer { get; private set; }
+
+        public string PipeName => _pipeName;
+        public string State => Session.State;
+        public bool IsAuthenticated => Session.IsAuthenticated;
+        public bool CanAcceptOperations => Session.CanAcceptOperations;
+        public string CurrentHostSessionId => Session.CurrentHostSessionId;
+        public int CurrentStaThreadId => _dispatcher != null ? _dispatcher.StaManagedThreadId : 0;
+        public bool IsStopped => Volatile.Read(ref _stopped) == 1;
+
+        /// <summary>
+        /// Test/offline and internal ctor. In production SwAddinEntry uses defaults (standard pipe name, adapter ID GUID and
+        /// secret=null -> Fail-Closed handshake until secret is provisioned by approved future flow; CM is never touched here).
+        /// Tests pass explicit isolated pipe name, canonical adapterId and in-memory test secret.
+        /// </summary>
+        public AddInRuntimeController(string pipeName = null, string adapterId = null, byte[] sharedSecret = null)
+        {
+            _pipeName = string.IsNullOrWhiteSpace(pipeName) ? PilProtocol.SwAddInPipeName : pipeName;
+            string effectiveAdapterId = string.IsNullOrWhiteSpace(adapterId) ? Guid.NewGuid().ToString("D") : adapterId;
+            Session = new AddInSessionState(effectiveAdapterId, sharedSecret);
+        }
+
+        public static void EnsureAssemblyResolveRegistered()
+        {
+            if (Interlocked.CompareExchange(ref _assemblyResolveRegistered, 1, 0) != 0) return;
+            AppDomain.CurrentDomain.AssemblyResolve += OnAssemblyResolve;
+        }
+
+        private static Assembly OnAssemblyResolve(object sender, ResolveEventArgs args)
+        {
+            try
+            {
+                string simpleName = new AssemblyName(args.Name).Name;
+                if (!string.Equals(simpleName, "SolidPilot.Contracts", StringComparison.Ordinal)) return null;
+
+                string dir = Path.GetDirectoryName(typeof(AddInRuntimeController).Assembly.Location);
+                string candidate = Path.Combine(dir, "SolidPilot.Contracts.dll");
+                return File.Exists(candidate) ? Assembly.LoadFrom(candidate) : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Must be invoked on the main STA thread. Creates the STA dispatcher and pipe server on that thread
+        /// and transitions state Uninitialized -> Idle. Never performs any COM calls itself.
+        /// </summary>
+        public bool StartOnCurrentStaThread(ICadStatusSource source)
+        {
+            if (source == null) throw new ArgumentNullException(nameof(source));
+            if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+                throw new InvalidOperationException("StartOnCurrentStaThread must be called on an STA thread.");
+            if (Volatile.Read(ref _stopped) == 1)
+                throw new InvalidOperationException("Controller was already stopped.");
+
+            lock (_lifecycleGate)
+            {
+                if (Volatile.Read(ref _started) == 1) return false;
+                _source = source;
+                EnsureAssemblyResolveRegistered();
+                _dispatcher = new AddInStaDispatcher(); // binds to this STA thread's message loop
+                Session.InitializeToIdle();            // Uninitialized -> Idle
+                PipeServer = new AddInPipeServer(_pipeName, this);
+                PipeServer.Start();
+                Volatile.Write(ref _started, 1);
+                return true;
+            }
+        }
+
+        internal async Task<bool> RunSourceStateSyncOnStaAsync(CancellationToken ct)
+        {
+            if (_source == null || _dispatcher == null) return false;
+            bool ok;
+            try
+            {
+                ok = await _dispatcher.InvokeAsync(() =>
+                {
+                    string failureReason;
+                    return _source.VerifyStateForNewSession(out failureReason);
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                ok = false;
+            }
+            Session.NoteSourceStateSyncOutcome(ok);
+            return ok;
+        }
+
+        internal void HandleGetCadStatusOnReadThread(AddInPipeServer.ConnectionContext conn, SolidPilot.Contracts.Ipc.IpcEnvelope inner)
+        {
+            PilGetCadStatusRequestPayload req;
+            try { req = PilMessageCodec.GetPayload<PilGetCadStatusRequestPayload>(inner); }
+            catch { return; } // malformed inner payload never calls Source
+
+            AddInSessionState.ActiveOperationHandle handle;
+            string rejectCode;
+            if (!Session.TryStartOperation(req.OperationId, inner.RequestId, out handle, out rejectCode))
+            {
+                // Refused before execution (Idle / Suspended / single-flight busy) — ICadStatusSource is NOT invoked.
+                _ = Task.Run(() => SendTerminalResponseSafeAsync(conn, handle, req.OperationId, inner.RequestId, PilOperationStatuses.Failed, rejectCode, null, false));
+                return;
+            }
+
+            _ = Task.Run(() => RunOperationWorkerAsync(conn, handle, req.IncludeActiveDocument));
+        }
+
+        private async Task RunOperationWorkerAsync(AddInPipeServer.ConnectionContext conn, AddInSessionState.ActiveOperationHandle handle, bool includeActiveDocument)
+        {
+            CancellationToken opToken = handle.Cts.Token;
+            CadStatusSnapshot snapshot = null;
+            bool faulted = false;
+            bool cancelExceptionSeen = false;
+
+            try
+            {
+                // Background worker awaits STA execution — it NEVER blocks the STA thread and never calls Source off-STA.
+                snapshot = await _dispatcher.InvokeAsync(() => _source.GetStatusSnapshot(opToken, includeActiveDocument), opToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelExceptionSeen = true;
+            }
+            catch (Exception)
+            {
+                faulted = true;
+            }
+
+            try
+            {
+                bool cancelled = cancelExceptionSeen || opToken.IsCancellationRequested;
+                bool stillCurrent = Session.IsHandleSessionCurrent(handle, conn.Generation, !conn.IsClosed);
+
+                if (cancelled)
+                {
+                    if (stillCurrent && Session.TrySetOperationTerminalStatus(handle, PilOperationStatuses.Cancelled))
+                    {
+                        await SendTerminalResponseSafeAsync(conn, handle, handle.OperationId, handle.RequestId, PilOperationStatuses.Cancelled, null, null, false).ConfigureAwait(false);
+                        Session.NoteCancelledResponseSent();
+                    }
+                    else
+                    {
+                        // Link lost / session replaced: cancellation suppresses any post-work action, write or retry.
+                        Session.ClearActiveOperation(handle);
+                        Session.NotePostLossActionSuppressed();
+                        return;
+                    }
+                }
+                else if (faulted || snapshot == null)
+                {
+                    if (stillCurrent && Session.TrySetOperationTerminalStatus(handle, PilOperationStatuses.Failed))
+                    {
+                        await SendTerminalResponseSafeAsync(conn, handle, handle.OperationId, handle.RequestId, PilOperationStatuses.Failed, PilErrorCodes.OperationException, null, false).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        Session.ClearActiveOperation(handle);
+                        Session.NotePostLossActionSuppressed();
+                        return;
+                    }
+                }
+                else
+                {
+                    if (stillCurrent && Session.TrySetOperationTerminalStatus(handle, PilOperationStatuses.Completed))
+                    {
+                        await SendTerminalResponseSafeAsync(conn, handle, handle.OperationId, handle.RequestId, PilOperationStatuses.Completed, null, snapshot, true).ConfigureAwait(false);
+                        Session.NoteCompletedResponseSent();
+                    }
+                    else
+                    {
+                        // E.g. uninterruptible step returned after link loss: AddIn performs NO post-step action.
+                        Session.ClearActiveOperation(handle);
+                        Session.NotePostLossActionSuppressed();
+                        return;
+                    }
+                }
+
+                Session.ClearActiveOperation(handle);
+            }
+            catch
+            {
+                Session.ClearActiveOperation(handle);
+            }
+        }
+
+        private async Task SendTerminalResponseSafeAsync(
+            AddInPipeServer.ConnectionContext conn,
+            AddInSessionState.ActiveOperationHandle handle,
+            string operationId,
+            string requestId,
+            string status,
+            string errorCode,
+            CadStatusSnapshot snapshot,
+            bool includeDocumentFields)
+        {
+            if (conn == null || conn.IsClosed || PipeServer == null) return;
+            try
+            {
+                var dto = new PilGetCadStatusResponsePayload
+                {
+                    OperationId = operationId,
+                    Status = status,
+                    ModelStateUnknown = string.Equals(status, PilOperationStatuses.Failed, StringComparison.Ordinal),
+                    CompletedUtc = DateTime.UtcNow.ToString("o"),
+                    ErrorCode = errorCode
+                };
+                if (snapshot != null)
+                {
+                    dto.SwRevision = snapshot.SwRevision;
+                    dto.SwProcessId = snapshot.SwProcessId;
+                    dto.StartupCompleted = snapshot.StartupCompleted;
+                    dto.CommandInProgress = snapshot.CommandInProgress;
+                    dto.ActiveDocumentTitle = snapshot.ActiveDocumentTitle;
+                    dto.ActiveDocumentKind = snapshot.ActiveDocumentKind;
+                    dto.ActiveDocumentSaveFlag = snapshot.ActiveDocumentSaveFlag;
+                }
+
+                byte[] bytes = Session.CreateProtectedDtoBytes(PilMessageTypes.PilGetCadStatusResponse, requestId, dto);
+                await PipeServer.WriteRawFrameAsync(conn, bytes).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Session/transport closed concurrently -> never retry, never write to another connection.
+            }
+        }
+
+        /// <summary>
+        /// Stops intake, cancels active work and stops pipe server bounded (stream disposal unblocks net48 reads).
+        /// Never blocks on STA message pump and never calls CloseDoc/ExitApp/COM.
+        /// </summary>
+        public void Stop()
+        {
+            if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
+            try { Session.BeginStopping(); } catch { }
+            AddInPipeServer ps = PipeServer;
+            if (ps != null)
+            {
+                try { ps.Stop(TimeSpan.FromSeconds(2)); } catch { }
+            }
+            try { if (_dispatcher != null) _dispatcher.Dispose(); } catch { }
+        }
+
+        public void Dispose()
+        {
+            Stop();
+        }
+    }
+}
