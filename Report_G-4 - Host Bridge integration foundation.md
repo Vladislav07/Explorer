@@ -1,8 +1,13 @@
 # Report G-4 — Host Bridge integration foundation
 
-> **ВАЖНО (обновление после корректировки G-4 — E2E authentication и replay protection):**
-> Разделы 1–13 ниже описывают **первоначальную базовую версию G-4** (закоммичена пользователем в `3249eed G-4`) и сохранены как историческая база. В криптографии и пост-handshake обмене этой версии были выявлены серьёзные дефекты (неиспользование общего секрета в HKDF, отсутствие HMAC/sequence на рабочих сообщениях и роль pipe-клиента с секретом вместо прозрачного Bridge).
-> **Актуальная, проверенная и действующая архитектура после корректировки описана в разделе «Дополнение A» в конце этого файла.** При расхождении формулировок разделов 1–13 с «Дополнением A» приоритет имеет «Дополнение A» и фактический текущий код.
+> **ВАЖНО — навигация по версиям и действующее описание (актуализировано в документальной задаче G-4.4, 29.12.2026):**
+> Этот файл сохраняет историю всех итераций G-4 без переписывания первоначального текста. Отдельные старые разделы сами по себе **не отражают текущий код**. При расхождениях действует цепочка приоритета (от раннего к позднему):
+> 1. **Разделы 1–13** — историческая первичная версия G-4 (`3249eed G-4`): ошибочный HKDF без участия секрета в IKM, рабочие кадры без HMAC/sequence. Это исторический снимок, а **не действующий протокол**. (Раздел 5/6 первоначального текста описывает `DeriveSessionKey` и старый вход HMAC — всё это заменено ниже.)
+> 2. **Дополнение A** — первая E2E корректировка (`542e0f5`): введены HKDF с общим секретом как IKM, HMAC и sequence в `PilProtectedFrame` и непрозрачный Bridge. Уточнено позже: список `info` HKDF и сигнатура в **A.3.1** (без `BridgeInstanceId`/`handshakeContextId`) и правило границы `long.MaxValue` в **A.3.4 п. 4** (где `long.MaxValue` принимался последним) **заменены разделом B.Финал**; упоминания `CryptographicOperations.FixedTimeEquals` в A.3.2 — с G-4.3 общий вызов `PilCryptoPrimitives.FixedTimeEquals` (XOR-цикл постоянного времени, семантика прежняя); указанное в **A.4** нахождение `PilProtectedTransport.cs`, `PilSessionSequenceGuard` и `PilIntegrationException` в `ApplicationHost` **заменено переносом в `Contracts` в G-4.3** (см. раздел C).
+> 3. **Дополнение B (включая «B.Финал»)** — проверка 5 пунктов и финальные криптоправки G-4.2 (`1a19367`): актуальные `info` HKDF с `BridgeInstanceId` и `handshakeContextId` и строгий предел `MaxNormalSequence = long.MaxValue - 1` (пограничный `long.MaxValue` не принимается/не испускается как рабочий кадр).
+> 4. **Раздел C (в конце этого файла) — синхронизация G-4.4 по итогам G-4.3 (`b8c3882 G-4.3`)**: действующие дополнения к поведению сессии и размещению кода после приёмки G-4 и закрытия MAJOR-замечаний: таймаут `AdapterRegistration` 30 с (F-MAJ-01), строго последовательная модель подключений **без вытеснения** (F-MAJ-02 — решение заменяет формулировку `R-09` про вытеснение; текст управляющего `_V1.md` по запрету не изменён и ждёт отдельного разрешения), перенос общих E2E-компонентов в `SolidPilot.Contracts` (`namespace SolidPilot.Contracts.Pil.E2E`) (F-MAJ-03), статусы замечаний и открытые пункты F-MIN-01/F-MIN-02 для приёмки будущего G-5.
+>
+> Фактическое описание реализации G-4.3 со всеми ссылками и тестами — в специализированном отчёте **`Report_G-4.3 — MAJOR Findings Resolution.md`** (с уточнением статуса F-MAJ-02, внесённым в G-4.4); общий снимок состояния — в **`PROGRESS.md`**; полный перечень оставшихся расхождений текста `_V1.md` и предложение по его синхронизации — в **`Report_G-4.4 — Documentation Synchronization.md`**. Снимок аудита G-4 на код до G-4.3 хранится в файле **`Приёмка G-4 — Host_Bridge Integration Foundation.md`** (снабжён пост-аудиторским статусным баннером и дополнением G-4.4).
 
 ## 1. Исходное состояние ветки и HEAD (§12)
 
@@ -340,6 +345,7 @@ Host (PilBridgeSession, сторона Host)                  Тестовый �
 ## A.3. HKDF, HMAC и sequence protection (§9.3)
 
 ### A.3.1. Исправленный HKDF-SHA256 (RFC 5869) — общий секрет как IKM
+> *(Уточнение синхронизации G-4.4: сигнатура и состав `info` в пункте 4 ниже дополнены позже полями `BridgeInstanceId` и `handshakeContextId` — см. раздел B.Финал п. 1 и раздел C настоящего отчёта. С G-4.3 класс `PilCryptoPrimitives` перенесён в сборку `SolidPilot.Contracts` (namespace `SolidPilot.Contracts.Pil.E2E`); вместо `CryptographicOperations.FixedTimeEquals` используется общий `PilCryptoPrimitives.FixedTimeEquals`.)*
 Метод `DeriveDirectionalSessionKeys(byte[] sharedSecret, byte[] clientNonce32, byte[] serverNonce32, string adapterId, string adapterInstanceId, out byte[] hostToAddInKey, out byte[] addInToHostKey)` заменил ошибочный `DeriveSessionKey`:
 1. Валидация: `sharedSecret` ровно 32 байта (не `null`), оба nonce ровно по 32 байта, непустые `adapterId`/`adapterInstanceId`.
 2. **Salt** = `SHA256(ClientNonce || ServerNonce)` (32 байта — nonce идут в соль/контекст, а не вместо секрета).
@@ -383,6 +389,7 @@ Host (PilBridgeSession, сторона Host)                  Тестовый �
 - На приёме `ValidateFrameStructure` проверяет наличие всех обязательных ключей (`IsRequired = true` в `[DataMember]` отклоняет отсутствующие ключи ещё сериализатором), каноничность `Mac` (Base64URL ровно 32 байта, без padding/стандартных символов) и диапазоны полей до дальнейшей проверки.
 
 ### A.3.4. Replay protection и порядок проверок (`PilEndToEndEndpoint.VerifyInboundFrame`)
+> *(Уточнение синхронизации G-4.4: буллет про `long.MaxValue` в пункте 4 ниже заменён строгим правилом G-4.2 из раздела B.Финал — последнее обычное значение `MaxNormalSequence = long.MaxValue - 1`, пограничный `long.MaxValue` отклоняется с `SequenceExhausted` без записи в счётчик и без dispatch/отправки. Класс `PilSessionSequenceGuard` и `PilEndToEndEndpoint` с G-4.3 находятся в `SolidPilot.Contracts`, namespace `SolidPilot.Contracts.Pil.E2E`.)*
 Строго реализован порядок §4 задания:
 1. Структурная проверка и декодирование `Mac` (не меняет счётчик).
 2. **Сначала проверка MAC** по `_receiveKey` через `FixedTimeEquals`: при неверном MAC немедленный отказ `AuthFailed` — счётчик **не трогается**. (Тест доказывает это контрпримером: после отвергнутого кадра с битым MAC и `Sequence = 3` валидно подписанный кадр с тем же `Sequence = 3` успешно принимается — значит, номер 3 не был израсходован.)
@@ -654,3 +661,77 @@ Untracked — ровно новый файл `PilProtectedTransport.cs` и эт�
 ```
 
 **Остановка:** финальная корректировка и регрессионный прогон выполнены. Следующий этап без отдельного разрешения пользователя не начинается. Представлено на проверку.
+
+---
+
+## C. Синхронизация G-4.4 после закрытия замечаний G-4.3 (29.12.2026, документальное дополнение)
+
+Раздел C — **актуальное действующее описание дополнений** поверх «B.Финал». Оно фиксирует решения пользователя, принятые уже после первичных отчётов, и фактический код коммита **`b8c3882 G-4.3`** (коммит сделан самим пользователем поверх `1a19367 G-4.2`). Сам текст разделов 1–13, «Дополнения A» и «Дополнения B» выше не переписывался — история решений сохранена, а их замены указаны явно. Специализированный отчёт реализации и тестов G-4.3: **`Report_G-4.3 — MAJOR Findings Resolution.md`**.
+
+### C.1. Хронология решений (трассируемость, а не переписывание истории)
+- **Исходный план `_V1.md`** предполагал G-4 как сервер плеча T1 с `PreAuth`/`Authenticated` (без готового HMAC до закрытия `OQ-V1-03`), отдельный класс `PilOperationCoordinator.cs`, CM-реализацию `AdapterSecretStore.cs` и (в `R-09`, строках 555, 586, 999, 1155, 1185) — модель вытеснения старой сессии новой при повторном входе с тем же `AdapterId`.
+- **Задание пользователя G-4:** отдельно разрешило G-4 (с точечной правкой `Program.cs` по F.1) и закрыло `OQ-V1-03` таблицей параметров (HMAC-SHA256, HKDF-SHA256, общий секрет 32 байта CSPRNG, nonce 32 байта Base64URL без padding, `PairingGrant` одноразовый 256 бит TTL 300 с, strict sequence 64 бита по направлениям). Пользователь прямо запретил создавать реальный Pairing и обращаться к CM, из-за чего CM-класс и реальное Pairing не реализовывались (`OQ-V1-04`).
+- **Корректирующие задания пользователя G-4 (E2E) → G-4.2:** ввели сквозную аутентификацию Host ↔ AddIn с непрозрачным Bridge без секретов/ключей; исправили HKDF (общий секрет — IKM); ввели два направленных ключа и HMAC рабочих кадров в отдельной оболочке `PilProtectedFrame` (без изменения `IpcEnvelope`/UI IPC); потребовали оставить операции внутри `PilBridgeSession` **без `PilOperationCoordinator.cs`**; затем в G-4.2 добавили `BridgeInstanceId` и `handshakeContextId` в `info` HKDF и строгий предел счётчика `MaxNormalSequence = long.MaxValue - 1` с отказом сеанса на пограничном `long.MaxValue`.
+- **Приёмка G-4** (отчёт **`Приёмка G-4 — Host_Bridge Integration Foundation.md`**, снимок на `1a19367`): вердикт **`ACCEPT WITH CONDITIONS`** (0 BLOCKER, 2508 passed). Выделены 3 замечания класса MAJOR: `F-MAJ-01` (нет таймаута ожидания регистрации), `F-MAJ-02` (несогласованность повторного входа с `R-09`), `F-MAJ-03` (E2E-код в `ApplicationHost` несовместим с `net48` AddIn).
+- **Задание пользователя G-4.3 и его решения:** пользователь утвердил конкретные решения по всем трём пунктам; реализация выполнена, проверена и закоммичена самим пользователем (`b8c3882 G-4.3`).
+- **Задание G-4.4 (настоящее документальное дополнение):** синхронизированы только неуправляющие отчёты и `PROGRESS.md`; код, тесты и управляющие документы (`CLAUDE.md`, `_V1.md`) не менялись.
+
+### C.2. F-MAJ-01 — таймаут ожидания `AdapterRegistration` (30 секунд)
+- После успешного handshake (`ClientProof` проверен, доверие `Active` подтверждено, ключи выведены) Host переходит в `Authenticated` и ждёт `AdapterRegistration` не более **30 секунд** (`PilBridgeSessionOptions.DefaultRegistrationTimeoutSeconds = 30`, свойство `RegistrationTimeout` по умолчанию `TimeSpan.FromSeconds(30)`).
+- При истечении срока: соединение закрывается, сессия терминально переходит в `Disconnected` и **не становится `Ready`**, `finally` в `RunAsync` вызывает `TerminateSession` и освобождает CTS и `Stream`, сервер `PilBridgeServer` освобождает серверный экземпляр pipe и создаёт новый — слот доступен новому подключению.
+- Диагностика на стороне сервера при чистом таймауте: `LastDisconnectReason = "RegistrationTimeout"`, `LastErrorCode = OperationTimeout` (best-effort защищённый `PilError` с безопасным текстом перед закрытием). Поздняя регистрация (даже с валидным MAC старой сессии) **не принимается** и не попадает в dispatch; повторное использование закрытой сессии невозможно.
+- Одновременные события разрешены без гонки: проверка отмены таймера сразу после чтения кадра до обработки; перед выставлением `Ready` таймер сначала снимается (`CancelAfter(Timeout.InfiniteTimeSpan)`), затем повторно проверяется `IsCancellationRequested`. Остановка Host (`hostShutdownToken`) имеет приоритет ветки закрытия (`LastDisconnectReason = "HostShutdown"`) и **не ждёт 30 секунд**.
+- Таймаут касается только ожидания регистрации — **он не отменяет и не путается с предварительным `PilProtocol.DefaultCommandTimeoutSeconds = 30`**: последний по-прежнему остаётся предварительным дефолтом таймаута команды `OperationTimeout`.
+- Подтверждение (из G-4.3): группа **24** runner (`85/85` проверок) — все 6 сценариев Этапа A задания G-4.3 плюс гонка EOF/таймаута, в т.ч. серия из 8 гонок на границе дедлайна.
+
+### C.3. F-MAJ-02 — строго последовательная модель подключений без вытеснения
+- **Утверждённое решение V1:** одновременно допускается только одно активное подключение; новое подключение **не вытесняет** действующую сессию, даже если `AdapterId` совпадает; принятие нового подключения возможно **только после завершения предыдущего соединения или обнаружения его потери**; реестр активных сессий по `AdapterId` не создаётся; механизм вытеснения не реализуется.
+- Фактическая реализация (`PilBridgeServer.cs`): серверный Named Pipe `maxNumberOfServerInstances = 1` (`CurrentUserOnly`), последовательный цикл `await session.RunAsync(...)` — следующий клиент ОС ожидает освобождения pipe instance и не создаёт `PilBridgeSession`, пока предыдущая сессия не завершена. Словаря сессий по `AdapterId` в `Program.cs` и сервере нет. Код сервера G-4.3 не переписывался (изменён XML-комментарий с фиксацией модели).
+- **Замена `R-09`:** формулировки `_V1.md` про вытеснение старой сессии (`:555`, `:586`, `:999`, `:1155`, `:1185`) и удаление записи из словаря живого реестра (`:630` в связке с `:623` «одно на активный `AdapterId`») **признаны несоответствующими утверждённому решению V1 и заменёнными строго последовательной моделью без вытеснения** (решение пользователя в задании G-4.3 §2 F-MAJ-02). Сам `_V1.md` не редактировался — синхронизация управляющего документа ждёт отдельного разрешения.
+- Подтверждение (из G-4.3): группа **25** runner (`37/37` проверок), включая тест с очередью второго клиента без параллельных активных сессий и тест на **реальном дочернем `ApplicationHost.exe`** (живая сессия не вытесняется, UI pipe работает, reconnect после закрытия с новым `HostSessionId`, штатный выход Host кодом `0`).
+
+### C.4. F-MAJ-03 — фактическое размещение общих E2E-компонентов (`Contracts`, `SolidPilot.Contracts.Pil.E2E`)
+С G-4.3 общие проводные E2E-компоненты находятся в существующем проекте **`SolidPilot.Contracts`** (`netstandard2.0`, C# 7.3, без NuGet и без ссылок на проекты), в **CLR namespace `SolidPilot.Contracts.Pil.E2E`**, папка **`src/SolidPilot.Contracts/Pil/E2E/`**:
+
+| Файл в `src/SolidPilot.Contracts/Pil/E2E/` | Типы (все в namespace `SolidPilot.Contracts.Pil.E2E`) |
+|---|---|
+| `PilCryptoPrimitives.cs` | `PilCryptoPrimitives` — канонический Base64URL, nonce CSPRNG, HMAC-SHA256 proofs (`ClientProof`/`ServerProof`), HKDF-SHA256 `DeriveDirectionalSessionKeys`, `FixedTimeEquals` (XOR-цикл BCL) |
+| `PilProtectedTransport.cs` | `PilEndToEndDirections`, `PilProtectedFrame` (`[DataContract(Namespace = "urn:solidpilot:pil.e2e.transport")]`, прежние 9 полей и `Order`/`IsRequired`/`EmitDefaultValue`), `PilProtectedFrameCodec`, `PilInboundVerificationResult`, `PilEndToEndEndpoint` |
+| `PilSessionSequenceGuard.cs` | `PilSessionSequenceGuard` (`MaxNormalSequence = long.MaxValue - 1`, строгий монотонный счётчик) |
+| `PilIntegrationException.cs` | `PilIntegrationException`, `PilIntegrationErrorCodes` (все строковые коды ошибок прежние) |
+
+**Что остаётся в `src/SolidPilot.ApplicationHost/Integration/` (5 файлов `.cs`, все в прежнем namespace `SolidPilot.ApplicationHost.Integration`):**
+- `PilBridgeServer.cs`, `PilBridgeSession.cs`, `BridgeProcessController.cs` — жизненный цикл сервера и сессии Host;
+- `PilHandshakeService.cs` — Host-сервис `PilHandshakeService` (читает секрет из `IAdapterSecretStore`), `PilDirectionalKeyPair`, `internal PilTestFixtureSecretStore` (класс `PilCryptoPrimitives` отсюда **перенесён** в `Contracts`);
+- `PilPairingService.cs` — `IPairingConsentProvider`, `TestOnlyPairingConsentProvider`, `PilPairingService` (in-memory TestOnly гранты).
+
+Старые файлы `src/SolidPilot.ApplicationHost/Integration/PilProtectedTransport.cs` и `.../PilIntegrationException.cs` **удалены после переноса** — в решении существует ровно один экземпляр каждого общего типа. Файл `AdapterSecretStore.cs` остаётся в `src/SolidPilot.ApplicationHost/Security/` (интерфейс секретов + тестовый вектор, без CM).
+
+**Почему неймспейс именно `SolidPilot.Contracts.Pil.E2E`, а не `SolidPilot.Contracts.Pil`:**
+инвариант G-1 (неизменённый тест группы 5 runner) требует, чтобы в точном неймспейсе `SolidPilot.Contracts.Pil` было **ровно 14 `[DataContract]` DTO** с `urn:solidpilot:pil`. Дочерний неймспейс сохранил этот инвариант **без правки ни одного теста групп 1–23** и одновременно поместил общие типы внутрь сборки `SolidPilot.Contracts.dll`. Будущему AddIn на `.NET Framework 4.8` достаточно разрешённой по `R-02` ссылки только на `SolidPilot.Contracts.csproj` (`using SolidPilot.Contracts.Pil;` и `using SolidPilot.Contracts.Pil.E2E;`) — ссылки AddIn на `ApplicationHost` **не требуется**.
+
+**Переносимость на .NET Framework 4.8 при сохранении криптографии и протокола:**
+- `System.Text.Json` в `ExtractOperationId` заменён чистым BCL-парсером верхнего уровня JSON (паритет с `System.Text.Json` проверен на 32 сложных входах); в сборке `Contracts` нет ссылок на `System.Text.Json` и `ApplicationHost`/`Core`/`Sqlite`;
+- `RandomNumberGenerator.GetBytes(int)` заменён на `RandomNumberGenerator.Create().GetBytes(byte[])` (те же 32 байта CSPRNG);
+- `CryptographicOperations.FixedTimeEquals` заменён на `PilCryptoPrimitives.FixedTimeEquals` — цикл XOR-аккумулятора без раннего выхода по содержимому (рекомендован прямо в `_V1.md:521`); результат сравнения идентичен;
+- алгоритмы HKDF-SHA256 (IKM = общий секрет) и HMAC-SHA256, все доменные строки, порядок байтов входа, направленность ключей, порядок **структура → MAC → `Direction` → sequence → dispatch**, правила границы счётчика и **сериализованный JSON кадра (`PilProtectedFrame`)** побайтово прежние — доказано независимыми векторами Python (`hmac`/`hashlib`, RFC 5869), побайтовым сравнением JSON-строки кадра и фактическим исполнением `SolidPilot.Contracts.dll` в реальном **.NET Framework 4.8.9310.0 CLR** (9/9 проверок с теми же значениями векторов, что и в `net10.0`).
+
+### C.5. Проверенные результаты G-4.3 (цитируются из `Report_G-4.3`, в G-4.4 не перезапускались)
+- Сборка всех **4 проектов Solution** (`Contracts`, `Core`, `ApplicationHost` через `dotnet build`; WPF `UI` `net48` через полный Visual Studio `MSBuild.exe` — все `exit 0`, 0 ошибок, 0 предупреждений) и внешнего runner `Pil.G1.Contracts.Tests` (`exit 0`).
+- Два последовательных полных прогона runner на коде коммита `b8c3882`: **оба `Passed = 2834, Failed = 0, Total = 2834`, `Skipped = 0`, exit code = 0** (группы 1–23 = 2508 без изменения тестов + новые группы 24, 25, 26 = 85 + 37 + 204 = 326 проверок). Плюс отдельная проверка `SolidPilot.Contracts.dll` на .NET Framework 4.8 CLR — 9/9.
+- В задаче G-4.4 исходный код и тесты не менялись, поэтому **сборка и тесты в G-4.4 не запускались** (по §6 задания G-4.4); между коммитом кода `b8c3882` и снимком G-4.4 код идентичен (`git diff b8c3882` затрагивает только документы синхронизации).
+
+### C.6. Статусы замечаний приёмки после G-4.3 и открытые пункты к будущему G-5
+**Статусы MAJOR (действующие):**
+- **F-MAJ-01 — `RESOLVED`** (таймаут 30 с реализован и покрыт тестами группы 24).
+- **F-MAJ-02 — `RESOLVED` в коде; документальная синхронизация управляющего документа (`_V1.md`) ожидает отдельного разрешения.** Это документальное отставание текста плана, а **не дефект реализованного кода** (код и тесты соответствуют решению пользователя).
+- **F-MAJ-03 — `RESOLVED`** (общие E2E-компоненты в `SolidPilot.Contracts`, namespace `SolidPilot.Contracts.Pil.E2E`, совместимость с `net48` доказана на реальном CLR 4.8).
+
+**Открытые замечания класса MINOR — НЕ устранены, обязательны к включению в критерии приёмки будущего G-5:**
+1. **F-MIN-01 (открыто, не исправлено в G-4.3/G-4.4):** тестовый клиент AddIn (`SimulatedE2EClient` в runner) вычисляет и фиксирует результат проверки `ServerProof` (`LastServerProofVerified`), но **не прерывает handshake при отрицательном результате** (продолжает отправлять `PilAuthResponse` и выводить ключи). Для будущего AddIn/клиентского узла в критериях приёмки G-5 должно быть обязательным: проверка `ServerProof` выполняется и проверяется **до отправки `PilAuthResponse` и до вывода сессионных ключей**, при неверном `ServerProof` handshake немедленно отклоняется без отправки `ClientProof` и без вывода ключей; должен быть негативный тест на неверный `ServerProof`.
+2. **F-MIN-02 (открыто, не исправлено в G-4.3/G-4.4):** поведение тестового AddIn при потере связи и в состоянии `Suspended` проверено **частично** (полное состояние `Suspended`/`SafeCancelAttempted`/`OutcomeUnknownPendingSync` проверялось ручным вызовом отсоединённой модели `SimulatedAddInNode` без `HostSessionId` и без ветки «безопасная отмена невозможна»; на реальной проводной E2E-цепочке проверялся только факт EOF чтения и `Interrupted` на стороне Host). Для критериев приёмки G-5 должна быть обязательной проверка соответствующего поведения AddIn и Bridge на реальном транспортном пути (потеря Host / разрыв плеча → прекращение приёма новых операций, состояние `Suspended` и сброс привязки к старой сессии, попытка безопасной отмены активной операции, отсутствие дальнейших действий при невозможности безопасной отмены до сверки состояния, неопределённый результат без автоповтора).
+
+**Прочее не относится к исправлениям G-4.3:** прочие замечания приёмки классов MINOR/`TECHNICAL DEBT`/`NOT VERIFIED` (`F-MIN-03`, `F-MIN-04` — по второй части про навигацию по отчёту G-4 и `PROGRESS.md` закрыта настоящей синхронизацией G-4.4; первая часть `F-MIN-04` про текст `_V1.md` остаётся до отдельного разрешения — см. ниже) и границы `OQ-V1-02`/`OQ-V1-04`/`OQ-V1-07` сохранены без изменений. Документальная неточность описания `LastDispatchedMessageType` в A.3.4 п. 5 (`:395`): фактически это свойство присваивается на входе в `HandleAuthenticatedMessageAsync` (до проверки внутреннего DTO); на отсечение битого MAC/replay/граничного sequence это не влияет, поскольку они отклоняются раньше в `VerifyInboundFrame`.
+
+**Синхронизация `_V1.md` — осталась открытой отдельной задачей:**
+текст `_V1.md` на диске не изменён в G-4.3 и G-4.4. Он по-прежнему содержит формулировки вытеснения `R-09` (`:555,586,999,1155,1185`) и записи словаря (`:623,630`), старые пометки о неразрешённости G-4 и открытом `OQ-V1-03`, не содержит правила таймаута регистрации 30 с и переноса E2E-типов в `Contracts/Pil/E2E/`. Полный точный перечень разделов и строк `_V1.md` с обоснованием каждой замены и готовыми предлагаемыми формулировками находится в разделах 4–6 отчёта **`Report_G-4.4 — Documentation Synchronization.md`**. Редактирование `_V1.md` допускается только по отдельному явному разрешению пользователя.
