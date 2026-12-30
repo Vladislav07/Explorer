@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -114,9 +115,31 @@ namespace SolidPilot.ApplicationHost
                     // TestOnly handshake/consent is hard-gated to SolidPilot.Test.* pipe names; production pipe names
                     // get no test secret store and no consent provider (Default Deny, never auto-Ready, never writes trust).
                     bool testBridgeMode = bridgePipeName.StartsWith("SolidPilot.Test.", StringComparison.Ordinal);
-                    IAdapterSecretStore bridgeSecretStore = testBridgeMode ? new PilTestFixtureSecretStore() : null;
-                    IPairingConsentProvider bridgeConsent = testBridgeMode ? new TestOnlyPairingConsentProvider(bridgePipeName) : null;
+                    var liveCmStore = testBridgeMode ? null : new WindowsCredentialManagerAdapterSecretStore();
+                    IAdapterSecretStore bridgeSecretStore = testBridgeMode ? (IAdapterSecretStore)new PilTestFixtureSecretStore() : liveCmStore;
                     var adapterRegistry = connManager != null ? new SqliteAdapterRegistryRepository(connManager) : null;
+                    // Pairing coordinator is NEVER auto-started in Program.cs: user initiation and explicit consent provider
+                    // (null here -> Fail-Closed PairingConsentDenied) come only from a separately authorized user action hook.
+                    var pairingCoordinator = new PilProvisioningCoordinator(adapterRegistry, liveCmStore, null, null);
+                    IPairingConsentProvider bridgeConsent = testBridgeMode
+                        ? new TestOnlyPairingConsentProvider(bridgePipeName)
+                        : pairingCoordinator.CreateSessionConsentProvider();
+
+                    // Bridge path selection (P-2 / OQ-V1-07): --bridge-exe is test-only; standard path is fixed relative to Host exe dir.
+                    bool explicitBridgeExe = !string.IsNullOrWhiteSpace(bridgeExePath);
+                    string effectiveBridgeExePath = explicitBridgeExe ? bridgeExePath : null;
+                    string[] standardMissingPublish = null;
+                    bool standardPathResolveFailed = false;
+                    if (!explicitBridgeExe)
+                    {
+                        try { effectiveBridgeExePath = BridgeProcessController.ResolveStandardBridgeExePathFromProcess(); }
+                        catch { effectiveBridgeExePath = null; }
+                        if (string.IsNullOrWhiteSpace(effectiveBridgeExePath))
+                            standardPathResolveFailed = true;
+                        else
+                            standardMissingPublish = BridgeProcessController.GetMissingPublishFiles(Path.GetDirectoryName(effectiveBridgeExePath));
+                    }
+
                     var bridgeRules = new List<PilPermissionRule>
                     {
                         new PilPermissionRule { Command = "Diagnostic.Ping", Effect = "Allow", Scope = PilPermissionScopes.Session },
@@ -124,7 +147,9 @@ namespace SolidPilot.ApplicationHost
                     };
                     var bridgeServerOptions = new PilBridgeServerOptions
                     {
-                        ExpectedClientImagePath = (!string.IsNullOrWhiteSpace(bridgeExePath) && System.IO.File.Exists(bridgeExePath)) ? bridgeExePath : null
+                        ExpectedClientImagePath = (!string.IsNullOrWhiteSpace(effectiveBridgeExePath) && File.Exists(effectiveBridgeExePath))
+                            ? Path.GetFullPath(effectiveBridgeExePath)
+                            : null
                     };
                     var handshakeService = new PilHandshakeService(bridgeSecretStore);
                     var bridgeServer = new PilBridgeServer(bridgePipeName, (stream, token) => new PilBridgeSession(
@@ -138,9 +163,15 @@ namespace SolidPilot.ApplicationHost
                             TestOnlyMode = testBridgeMode,
                             PermissionRules = new List<PilPermissionRule>(bridgeRules)
                         }), bridgeServerOptions);
-                    var bridgeProcessController = new BridgeProcessController(bridgeExePath, bridgePipeName, addinPipeName);
+                    var bridgeProcessController = new BridgeProcessController(effectiveBridgeExePath, bridgePipeName, addinPipeName);
                     CancellationTokenSource bridgeCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token);
-                    Task bridgeTask = RunBridgeIntegrationSafelyAsync(bridgeServer, bridgeProcessController, bridgeCts.Token);
+                    Task bridgeTask = RunBridgeIntegrationSafelyAsync(
+                        bridgeServer,
+                        bridgeProcessController,
+                        bridgeCts.Token,
+                        explicitBridgeExe,
+                        standardPathResolveFailed,
+                        standardMissingPublish);
 
                     try
                     {
@@ -150,9 +181,12 @@ namespace SolidPilot.ApplicationHost
                     }
                     finally
                     {
+                        // P-2 requirement: _stopping flag is set BEFORE closing IPC / bridgeCts and before initiating Bridge termination.
+                        try { bridgeProcessController.BeginGracefulStop(); } catch { }
                         try { bridgeCts.Cancel(); } catch { }
                         try { await bridgeProcessController.StopAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
                         try { await Task.WhenAny(bridgeTask, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false); } catch { }
+                        try { pairingCoordinator.Dispose(); } catch { }
                         bridgeCts.Dispose();
                         bridgeProcessController.Dispose();
                     }
@@ -173,16 +207,60 @@ namespace SolidPilot.ApplicationHost
         private static async Task RunBridgeIntegrationSafelyAsync(
             PilBridgeServer bridgeServer,
             BridgeProcessController bridgeProcess,
-            CancellationToken bridgeToken)
+            CancellationToken bridgeToken,
+            bool explicitBridgeExe,
+            bool standardPathResolveFailed,
+            string[] standardMissingPublish)
         {
-            // Own error boundary: a failure of the Bridge server must NEVER fault Main or stop UI IpcServer chat (plan F.1 line 643).
-            try
+            // Own error boundary: any failure of Bridge process/server must NEVER fault Main or stop UI IpcServer chat.
+            // Subscribe BEFORE Start() so even an instantly failing Bridge process is observed with its ExitCode.
+            bridgeProcess.BridgeExited += exitCode =>
             {
-                bridgeProcess.Start();
+                try
+                {
+                    string ipcState = "None";
+                    try { ipcState = bridgeServer.LastSession != null ? bridgeServer.LastSession.SessionState : "None"; } catch { }
+                    string detail = "unexpected=" + bridgeProcess.ExitedUnexpectedly + "; ipc=" + ipcState + "; gracefulStop=" + bridgeProcess.IsStopping;
+                    DiagnosticLogger.Write("bridge_process_exited", "Bridge", exitCode, detail);
+                    Console.Error.WriteLine("[Host] Bridge exited (code=" + (exitCode.HasValue ? exitCode.Value.ToString() : "unknown")
+                        + ", unexpected=" + bridgeProcess.ExitedUnexpectedly + ", ipc=" + ipcState + ") — integration unavailable, AI Chat continues.");
+                }
+                catch { }
+            };
+
+            bool allowStart = true;
+            if (!explicitBridgeExe)
+            {
+                // Standard mode (no --bridge-exe): fixed relative path + mandatory 5-file publish check before launching anything.
+                if (standardPathResolveFailed)
+                {
+                    allowStart = false;
+                    try { DiagnosticLogger.Write("bridge_path_resolve_failed", "Bridge", null, "Host exe directory could not be resolved."); } catch { }
+                    Console.Error.WriteLine("[Host] Bridge path could not be resolved — integration unavailable; Host and AI Chat continue.");
+                }
+                else if (standardMissingPublish != null && standardMissingPublish.Length > 0)
+                {
+                    allowStart = false;
+                    try { DiagnosticLogger.Write("bridge_publish_incomplete", "Bridge", null, string.Join(",", standardMissingPublish)); } catch { }
+                    Console.Error.WriteLine("[Host] Bridge publish set incomplete (" + string.Join(",", standardMissingPublish) + ") — integration unavailable; Host and AI Chat continue.");
+                }
             }
-            catch (Exception ex)
+
+            if (allowStart)
             {
-                Console.Error.WriteLine("[Host] Bridge process start failed (" + ex.GetType().Name + ") — Bridge disabled for this run.");
+                try
+                {
+                    bool started = bridgeProcess.Start();
+                    if (!started && explicitBridgeExe)
+                    {
+                        try { DiagnosticLogger.Write("bridge_start_failed", "Bridge", null, "BridgeProcessController.Start returned false."); } catch { }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    try { DiagnosticLogger.Write("bridge_start_failed", "Bridge", null, ex.GetType().Name); } catch { }
+                    Console.Error.WriteLine("[Host] Bridge process start failed (" + ex.GetType().Name + ") — Bridge disabled for this run.");
+                }
             }
 
             try
@@ -194,6 +272,7 @@ namespace SolidPilot.ApplicationHost
             }
             catch (Exception ex)
             {
+                try { DiagnosticLogger.Write("bridge_server_error", "Bridge", null, ex.GetType().Name); } catch { }
                 Console.Error.WriteLine("[Host] Bridge server stopped on error (" + ex.GetType().Name + ") — UI chat continues.");
             }
         }

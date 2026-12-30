@@ -4,6 +4,8 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using SolidPilot.Contracts.Pil;
+using SolidPilot.Contracts.Pil.Provisioning;
+using SolidPilot.Contracts.Security;
 
 namespace SolidPilot.Pil.SolidWorksAddIn
 {
@@ -21,6 +23,7 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
         private AddInStaDispatcher _dispatcher;
         private ICadStatusSource _source;
+        private ISecretStore32 _secretStore;
         private int _started;
         private int _stopped;
 
@@ -45,6 +48,49 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             _pipeName = string.IsNullOrWhiteSpace(pipeName) ? PilProtocol.SwAddInPipeName : pipeName;
             string effectiveAdapterId = string.IsNullOrWhiteSpace(adapterId) ? Guid.NewGuid().ToString("D") : adapterId;
             Session = new AddInSessionState(effectiveAdapterId, sharedSecret);
+        }
+
+        /// <summary>
+        /// Configures the AddIn secret store used for on-demand handshake secret loading and local provisioning.
+        /// Tests inject in-memory ISecretStore32 implementations; P-4 never passes a live CM backend in tests.
+        /// </summary>
+        public void UseSecretStore(ISecretStore32 secretStore)
+        {
+            if (secretStore == null) throw new ArgumentNullException(nameof(secretStore));
+            _secretStore = secretStore;
+            Session.SetSecretResolver(id =>
+            {
+                try { return secretStore.GetSecretAsync(id, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch { return null; }
+            });
+        }
+
+        /// <summary>
+        /// Runs the separate local provisioning client against Host's provisioning pipe.
+        /// Does NOT start Bridge and does NOT mark session Ready; Ready comes only from subsequent D.1.6 handshake.
+        /// </summary>
+        public Task<ProvisioningClientResult> ProvisionSecretAsync(string provisioningPipeName, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            ISecretStore32 store = _secretStore;
+            if (store == null)
+            {
+                return Task.FromResult(new ProvisioningClientResult { Success = false, ErrorCode = "StorageUnavailable", Message = "AddIn secret store is not configured." });
+            }
+            var client = new AddInProvisioningClient(provisioningPipeName, Session, store);
+            return client.ProvisionAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// Best-effort local secret deletion on AddIn side; clears in-memory secret/keys so this instance cannot keep using them.
+        /// Failure to delete CM copy never touches Host's Revoked status (Host enforces Revoked in PilAdapters).
+        /// </summary>
+        public async Task<bool> DeleteLocalSecretAsync(CancellationToken cancellationToken = default(CancellationToken))
+        {
+            Session.ClearSharedSecretLocal();
+            ISecretStore32 store = _secretStore;
+            if (store == null) return false;
+            try { return await store.DeleteSecretAsync(Session.AdapterId, cancellationToken).ConfigureAwait(false); }
+            catch { return false; }
         }
 
         public static void EnsureAssemblyResolveRegistered()

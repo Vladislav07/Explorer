@@ -111,6 +111,7 @@ namespace Pil.G6.AddIn.Tests
                 RunGroup("5. AddIn Stop() bounded without hang (idle and silent client)", TestG6StopGroup);
                 RunGroup("6. Production AddIn end-to-end with external Bridge G-5 process", TestG6WithExternalBridgeGroup);
                 RunGroup("7. Side-effects, registry, DB metadata and process hygiene", TestG6SideEffectsGroup);
+                RunGroup("8. P-4 AddIn provisioning client, secret store and D.1.6 Ready gate", TestP4AddInProvisioningGroup);
             }
             catch (Exception ex)
             {

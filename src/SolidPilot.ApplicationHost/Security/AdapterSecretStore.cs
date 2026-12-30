@@ -71,4 +71,78 @@ namespace SolidPilot.ApplicationHost.Security
             return RandomNumberGenerator.GetBytes(32);
         }
     }
+
+    /// <summary>
+    /// Write/delete extension used ONLY by the approved Pairing/Revoke coordinator in ApplicationHost.
+    /// PilBridgeSession / PilHandshakeService keep using read-only IAdapterSecretStore.
+    /// </summary>
+    public interface IWritableAdapterSecretStore : IAdapterSecretStore
+    {
+        Task<bool> SaveSecretAsync(string adapterId, byte[] secret32, CancellationToken cancellationToken);
+        Task<bool> DeleteSecretAsync(string adapterId, CancellationToken cancellationToken);
+    }
+
+    /// <summary>
+    /// Production Host Credential Manager secret store (32-byte AdapterSecret) using the shared advapi32 backend.
+    /// Separate record from AddIn (Host target prefix "SolidPilot.Pil.Adapter." vs AddIn "SolidPilot.Pil.AddIn.Adapter.").
+    /// Tests must inject an in-memory fake ICredentialBackend; P-4 never calls real CM write/delete.
+    /// </summary>
+    public sealed class WindowsCredentialManagerAdapterSecretStore : IWritableAdapterSecretStore, Contracts.Security.ISecretStore32
+    {
+        private readonly Contracts.Security.ICredentialBackend _backend;
+
+        public WindowsCredentialManagerAdapterSecretStore(Contracts.Security.ICredentialBackend backend = null)
+        {
+            _backend = backend ?? new Contracts.Security.WindowsCredentialBackend();
+        }
+
+        public Task<byte[]> GetSecretAsync(string adapterId, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(adapterId)) return Task.FromResult<byte[]>(null);
+            try
+            {
+                byte[] b = _backend.ReadCredentialBlob(PilAdapterSecretTargets.BuildTargetName(adapterId));
+                if (b == null || b.Length != 32) return Task.FromResult<byte[]>(null);
+                byte[] copy = (byte[])b.Clone();
+                Array.Clear(b, 0, b.Length);
+                return Task.FromResult(copy);
+            }
+            catch
+            {
+                return Task.FromResult<byte[]>(null); // Fail-Closed on CM read error
+            }
+        }
+
+        public Task<bool> SaveSecretAsync(string adapterId, byte[] secret32, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(adapterId) || secret32 == null || secret32.Length != 32) return Task.FromResult(false);
+            try
+            {
+                byte[] copy = (byte[])secret32.Clone();
+                bool ok = _backend.WriteCredentialBlob(PilAdapterSecretTargets.BuildTargetName(adapterId), copy, adapterId);
+                Array.Clear(copy, 0, copy.Length);
+                return Task.FromResult(ok);
+            }
+            catch
+            {
+                return Task.FromResult(false);
+            }
+        }
+
+        public Task<bool> DeleteSecretAsync(string adapterId, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(adapterId)) return Task.FromResult(false);
+            try
+            {
+                return Task.FromResult(_backend.DeleteCredentialBlob(PilAdapterSecretTargets.BuildTargetName(adapterId)));
+            }
+            catch
+            {
+                return Task.FromResult(false);
+            }
+        }
+    }
 }

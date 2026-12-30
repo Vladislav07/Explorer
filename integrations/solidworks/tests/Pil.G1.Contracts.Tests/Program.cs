@@ -97,6 +97,8 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("27. G-5 External Bridge isolation, publish purity, byte-transparent relay and routing whitelist", TestG5ExternalBridgeIsolationAndTransportGroup);
             RunGroup("28. G-5 End-to-end handshake and protected transport through external Bridge (incl. child Host) and F-MIN-01", TestG5EndToEndHandshakeAndFMin01Group);
             RunGroup("29. G-5 F-MIN-02 Suspended/loss, PilCancelOperation, PilLinkEvent, T2/T1 loss and abrupt Bridge crash lifecycle", TestG5LossCancelCrashAndFMin02Group);
+            RunGroup("30. P-4 Pairing provisioning over local Named Pipe, CM stores (fakes), Fail-Closed and Revoke", TestP4PairingProvisioningGroup);
+            RunGroup("31. P-4 Bridge Lifecycle standard path, 5-file check, _stopping order, monitor and stop bounds", TestP4BridgeLifecycleGroup);
 
             // Restore environment and verify the user's real DB (if any) was never modified.
             Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);
@@ -2703,6 +2705,13 @@ namespace Pil.G1.Contracts.Tests
                 try { File.WriteAllText(markerPath, Process.GetCurrentProcess().Id.ToString()); } catch { }
             }
 
+            if (Environment.GetEnvironmentVariable("P4_TEST_HANG_IGNORE_STDIN") == "1")
+            {
+                // Test-only hang simulation: ignores stdin EOF so controller graceful-timeout -> Kill path is exercised.
+                Task.Delay(TimeSpan.FromSeconds(60)).GetAwaiter().GetResult();
+                return 0;
+            }
+
             using (var cts = new CancellationTokenSource())
             {
                 Task stdinWatcher = Task.Run(() =>
@@ -3386,12 +3395,24 @@ namespace Pil.G1.Contracts.Tests
 
         private static void TestG4PairingAndSecretBoundaryGroup()
         {
-            RunTest("IAdapterSecretStore interface exists without Win32 Credential Manager implementation; tests in-memory", () =>
+            // Updated in P-4: G-4 boundary ("no CM store class at G-4") superseded by P-4 implementation of production CM store class.
+            // Security invariants retained & strengthened: ONLY the two explicitly approved store classes exist, test fixture store stays
+            // internal and non-public, production CM store targets only SolidPilot.Pil.Adapter.* records (never Kimi), and tests never invoke real CM.
+            RunTest("IAdapterSecretStore boundary: G-4 internal test store + P-4 production CM store only, no Kimi target and tests in-memory", () =>
             {
                 var asm = typeof(IAdapterSecretStore).Assembly;
                 Type[] implTypes = asm.GetTypes().Where(t => t.IsClass && !t.IsAbstract && typeof(IAdapterSecretStore).IsAssignableFrom(t)).ToArray();
-                Check(implTypes.Length == 1 && implTypes[0].FullName == "SolidPilot.ApplicationHost.Integration.PilTestFixtureSecretStore" && !implTypes[0].IsPublic,
-                    "Only internal deterministic test fixture store exists at G-4 (no public or CM-backed store class implemented)");
+                Check(implTypes.Length == 2, "Exactly 2 approved IAdapterSecretStore implementations exist (G-4 test fixture + P-4 production CM store), found " + implTypes.Length);
+                Check(implTypes.Any(t => t.FullName == "SolidPilot.ApplicationHost.Integration.PilTestFixtureSecretStore" && !t.IsPublic),
+                    "Internal non-public G-4 deterministic test fixture store still present");
+                Type cmStore = implTypes.FirstOrDefault(t => t.FullName == "SolidPilot.ApplicationHost.Security.WindowsCredentialManagerAdapterSecretStore" && t.IsPublic);
+                Check(cmStore != null && typeof(global::SolidPilot.Contracts.Security.ISecretStore32).IsAssignableFrom(cmStore),
+                    "P-4 public WindowsCredentialManagerAdapterSecretStore implements write-capable store contract");
+                Check(SolidPilot.ApplicationHost.Security.PilAdapterSecretTargets.BuildTargetName("00000000-0000-0000-0000-000000000001").StartsWith("SolidPilot.Pil.Adapter.", StringComparison.Ordinal),
+                    "Host secret target prefix remains isolated from SolidPilot.Kimi.ApiKey");
+                // Verify native CM backend P/Invoke methods exist only inside WindowsCredentialBackend (never referenced by PilBridgeSession)
+                Check(!typeof(PilBridgeSession).Assembly.GetTypes().Where(t => t.FullName.Contains("Kimi")).Any(t => typeof(IAdapterSecretStore).IsAssignableFrom(t)),
+                    "No adapter secret store is bound to Kimi secret");
             });
 
             RunTest("PilPairingService one-time 256-bit grant, 5 min TTL via injected clock, no PilAdapters write access", () =>

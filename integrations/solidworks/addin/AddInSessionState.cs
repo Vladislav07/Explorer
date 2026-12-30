@@ -37,7 +37,8 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
         private readonly object _sync = new object();
         private readonly object _sendGate = new object();
-        private readonly byte[] _sharedSecret;
+        private byte[] _sharedSecret;
+        private Func<string, byte[]> _secretResolver;
 
         private string _state = StateUninitialized;
         private bool _isAuthenticated;
@@ -88,6 +89,8 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         public string BridgeInstanceId { get { lock (_sync) return _bridgeInstanceId; } }
         public string HandshakeContextId { get { lock (_sync) return _handshakeContextId; } }
         public long SessionGeneration { get { lock (_sync) return _generation; } }
+        public bool HasActiveSecret { get { lock (_sync) return _sharedSecret != null && _sharedSecret.Length == 32; } }
+        public void SetSecretResolver(Func<string, byte[]> resolver) { lock (_sync) { _secretResolver = resolver; } }
 
         public string LastHandshakeErrorCode { get; private set; }
         public string LastProtectedRejectCode { get; private set; }
@@ -183,18 +186,21 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         /// </summary>
         public bool VerifyServerProofOrReject(PilChallengePayload challenge, out string failureCode)
         {
+            EnsureSecretLoaded();
             string cnB64, bridgeId, ctxId;
+            byte[] secretSnapshot;
             lock (_sync)
             {
                 cnB64 = _clientNonce;
                 bridgeId = _bridgeInstanceId;
                 ctxId = _handshakeContextId;
+                secretSnapshot = _sharedSecret;
             }
 
             bool ok = false;
             try
             {
-                if (_sharedSecret != null && _sharedSecret.Length == 32 && !string.IsNullOrWhiteSpace(cnB64)
+                if (secretSnapshot != null && secretSnapshot.Length == 32 && !string.IsNullOrWhiteSpace(cnB64)
                     && challenge != null && string.Equals(challenge.AdapterInstanceId, AdapterInstanceId, StringComparison.Ordinal)
                     && !string.IsNullOrWhiteSpace(challenge.ServerNonce) && !string.IsNullOrWhiteSpace(challenge.ServerProof)
                     && !string.IsNullOrWhiteSpace(ctxId))
@@ -203,7 +209,7 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                     PilCryptoPrimitives.DecodeNonce32(challenge.ServerNonce);
 
                     string expectedB64 = PilCryptoPrimitives.ComputeServerProofBase64Url(
-                        _sharedSecret, AdapterId, AdapterInstanceId, bridgeId, cnB64, challenge.ServerNonce, ctxId);
+                        secretSnapshot, AdapterId, AdapterInstanceId, bridgeId, cnB64, challenge.ServerNonce, ctxId);
                     byte[] expectedBytes = PilCryptoPrimitives.DecodeBase64UrlCanonical(expectedB64);
                     byte[] actualBytes = PilCryptoPrimitives.DecodeBase64UrlCanonical(challenge.ServerProof);
                     ok = expectedBytes != null && actualBytes != null
@@ -483,6 +489,71 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
         public void NoteProtectedLinkEvent() { lock (_sync) _protectedLinkEventCount++; }
         public void NoteRejectedOpenPostHandshake() { lock (_sync) _rejectedOpenPostHandshakeCount++; }
+
+        /// <summary>
+        /// Resolves secret from the configured secret store when session holds none yet (e.g. after process restart).
+        /// Store IO runs outside _sync lock. Failure leaves _sharedSecret null (Fail-Closed).
+        /// </summary>
+        private void EnsureSecretLoaded()
+        {
+            Func<string, byte[]> resolver;
+            lock (_sync)
+            {
+                if (_sharedSecret != null && _sharedSecret.Length == 32) return;
+                resolver = _secretResolver;
+            }
+            if (resolver == null) return;
+            byte[] loaded = null;
+            try { loaded = resolver(AdapterId); } catch { loaded = null; }
+            lock (_sync)
+            {
+                if (_sharedSecret == null && loaded != null && loaded.Length == 32)
+                    _sharedSecret = (byte[])loaded.Clone();
+            }
+        }
+
+        /// <summary>
+        /// Installs the newly provisioned 32-byte secret AFTER local store verification and server Complete(Paired).
+        /// Invalidates any previous keys/session/sequence state and NEVER marks session Ready — Ready requires a fresh D.1.6 handshake.
+        /// </summary>
+        public void SetProvisionedSecret(byte[] secret32)
+        {
+            if (secret32 == null || secret32.Length != 32) throw new ArgumentException("Secret must be 32 bytes.", nameof(secret32));
+            lock (_sync)
+            {
+                if (_state == StateStopping) throw new InvalidOperationException("Session is Stopping.");
+                if (_sharedSecret != null) Array.Clear(_sharedSecret, 0, _sharedSecret.Length);
+                _sharedSecret = (byte[])secret32.Clone();
+                _endpoint = null;
+                _isAuthenticated = false;
+                _serverProofOk = false;
+                _registrationDone = false;
+                _currentHostSessionId = null;
+                _clientNonce = null;
+                _handshakeContextId = null;
+                _generation++;
+                if (_state == StateSuspended) _state = StateIdle;
+            }
+        }
+
+        /// <summary>
+        /// Best-effort local secret removal (e.g. local revoke cleanup). Never restores Ready — moves Ready to Suspended.
+        /// </summary>
+        public void ClearSharedSecretLocal()
+        {
+            lock (_sync)
+            {
+                if (_sharedSecret != null) Array.Clear(_sharedSecret, 0, _sharedSecret.Length);
+                _sharedSecret = null;
+                _endpoint = null;
+                _isAuthenticated = false;
+                _serverProofOk = false;
+                _registrationDone = false;
+                _currentHostSessionId = null;
+                _generation++;
+                if (_state == StateReady) _state = StateSuspended;
+            }
+        }
 
         public void EnterSuspended(string reason)
         {
