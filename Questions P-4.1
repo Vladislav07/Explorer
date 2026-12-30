@@ -1,0 +1,143 @@
+1. Обнаруженное ограничение (факты исходников, проверенные чтением кода)
+
+В src/ сейчас нет механизма обнаружения непарных AddIn, способного дать UI достоверного «кандидата» до Pairing и подтвердить связку AdapterId/AdapterInstanceId ↔ PID процесса AddIn. Причины по цепочке:
+
+1.1. В Host нет списка/реестра обнаруженных AddIn — есть только слот последней сессии
+
+- По всему src/ нет ни одного класса/метода discovery или списка адаптеров (Discovered, Discovery, ListAdapters, GetAdapters, ConnectedAdapters — 0 совпадений вне bin/obj).
+- В ApplicationHost AdapterInstanceId встречается только в 5 файлах: Program.cs, PilBridgeServer.cs, PilBridgeSession.cs, PilHandshakeService.cs, PilProvisioningCoordinator.cs.
+- PilBridgeServer хранит только одно свойство LastSession (PilBridgeServer.cs:38, 142) и событие SessionCreated (:41), работает в строго серийном режиме одного подключения (maxNumberOfServerInstances = 1, F-MAJ-02, PilBridgeServer.cs:66) — реестр активных адаптеров по AdapterId явно запрещён решением G-4.3.
+
+1.2. Непарный AddIn физически не удерживает сессию с Host — LastSession хранит лишь мёртвую сессию с непроверенными строками
+
+- В PreAuth Host ждёт только PilHello → PilAuthResponse (PilBridgeSession). Дальше сессия рвётся до выдачи Authenticated:
+  - На стороне AddIn (F-MIN-01): у реального AddIn в SwAddinEntry секрет null → PilHandshakeService Host при отсутствии секрета в CM-записи формирует ServerProof = null (PilHandshakeService.cs:101–110); AddIn VerifyServerProofOrReject отвергает пустой/неверный ServerProof до вычисления ClientProof и сразу закрывает T2 (ServerProofRejected).
+  - На стороне Host: даже если бы ClientProof пришёл, перед выдачей Authenticated выполняется CheckAdapterTrustAllowedAsync() (PilBridgeSession.cs:432–442) — без строки Active в PilAdapters выдаётся отказ (PairingRequired), result.Success = false, сессия переводится в терминальный Disconnected (:447–453).
+- _hello запоминается на первом открытом PilHello (PilBridgeSession.cs:395) и не очищается при TerminateSession (:981–1013). Поэтому LastSession.AdapterId и LastSession.AdapterInstanceId после отвала — это просто открытые самозаявленные строки из cleartext PilHello от давно разорванного соединения (или чужого процесса, приславшего любой PilHello на локальный T1 pipe с CurrentUserOnly ACL). Это не доказывает, что живой AddIn с таким ID сейчас существует и ждёт сопряжения.
+
+1.3. Host вообще не знает PID процесса AddIn по T1 — на T1 виден PID процесса Bridge
+
+- Клиентом Named Pipe на плече T1 является Bridge, а не AddIn. Поэтому PilBridgeServer.cs:117 (TryGetClientProcessId(serverStream)) и :134 (session.ClientProcessId = clientPid) записывают в ClientProcessId (PilBridgeSession.cs:95) PID SolidPilot.Pil.Bridge.exe, а не SLDWORKS.exe.
+- В PilHelloPayload (PilPayloads.cs:6–27) есть только поля AdapterKind, AdapterInstanceId, ClientNonce, AdapterId, BridgeInstanceId, ClientVersion — ни PID процесса AddIn, ни пути его образа, ни версии CAD. CadRevision передаётся позже только в защищённом AdapterRegistration после успешной аутентификации.
+- Значит проверка п. 4.7 («AdapterId, AdapterInstanceId и PID того самого экземпляра AddIn, которого подтвердил пользователь») на текущих данных T1 выполнена быть не может.
+
+1.4. В PilProvisioningCoordinator (P-4) PID и AdapterInstanceId не связаны между собой доказательно
+
+- На provisioning pipe Host действительно проверяет реальный PID подключившегося процесса из ОС (GetNamedPipeClientProcessId, PilProvisioningCoordinator.cs:502–534) и имя его исполняемого образа (по умолчанию "SLDWORKS.exe", :33).
+- Но AdapterId и AdapterInstanceId при этом проверяются только как совпадение строк с параметрами BeginPairingAsync (:231–232) по полям JSON ClientHello (hello.AdapterId, hello.AdapterInstanceId), которые присылает тот же клиент. Независимого подтверждения того, что этот PID SLDWORKS.exe владеет именно этим AdapterInstanceId (а не просто написал его в JSON), существующие механизмы P-1/P-4 не дают.
+
+1.5. У живого AddIn нет существующего пути узнать, к какому provisioning pipe подключаться
+
+- При запуске внутри SOLIDWORKS SwAddinEntry.ConnectCore создаёт new AddInRuntimeController() (SwAddinEntry.cs:45) с sharedSecret = null, новым случайным AdapterId на каждый запуск (AddInRuntimeController.cs:46) и не вызывает ни UseSecretStore, ни ProvisionSecretAsync.
+- Метод ProvisionSecretAsync(string provisioningPipeName, …) (AddInRuntimeController.cs:72) и AddInProvisioningClient получают имя provisioning pipe только явной строкой-параметром внутри процесса AddIn. В тестах P-4 тестовый код передавал её напрямую в памяти — в реальном процессе SOLIDWORKS этого канала доставки имени pipe нет:
+  - передать имя pipe по T1/T2 до входа нельзя — сессия умирает на PreAuth (см. 1.2), а T2 на старте используется Bridge для пересылки handshake;
+  - передавать имя pipe через сам Bridge запрещено моделью P-1/P-3.1 (provisioning не идёт через Bridge);
+  - инициировать подключение из AddIn к фиксированному заранее известному pipe означает ввести новый канал/протокол оповещения кандидата — именно то, что п. 6 прямо запрещает создавать самостоятельно.
+
+1.6. Что ещё проверено на preflight по UI и UI IPC
+
+- В UI IPC сейчас нет ни одного сообщения для списка AddIn или Pairing: IpcMessageTypes.cs содержит только чат, операции (StartOperationRequest/CancelRequest), ключ провайдера, ping и HostShutdownRequest; PingResponsePayload — только Echo и временные метки.
+- В ApplicationHost IpcServer и IpcClientSession (switch на IpcClientSession.cs:198–384) сейчас вообще не связаны с интеграционным контуром: IpcServer создаётся в Program.cs до создания PilBridgeServer и PilProvisioningCoordinator.
+- Существующий PilProvisioningCoordinator (BeginPairingAsync) и IUserPairingConsent как механизм согласия/гранта/provisioning готовы и переиспользуемы — проблема исключительно на стыке «обнаружение идентифицируемого кандидата до согласия ↔ доставка параметров входа в локальный provisioning ↔ повторная сверка живого экземпляра и его PID».
+
+Дополнительно (не причина самой остановки по п. 6, но влияет на живой сценарий): задача упаковки публикации Bridge P-4.2 ещё не выполнялась (и по п. 8 выделена в отдельную задачу), поэтому в штатной папке bin Host комплекта 5 файлов Bridge сейчас нет и Bridge без --bridge-exe в боевом режиме не стартует.
+
+---
+
+2. Конкретные затронутые компоненты (если будет дано решение на продолжение)
+
+Компонент / файлы: UI (net48 WPF): src/SolidPilot.UI/MainWindow.xaml, MainWindow.xaml.cs,
+  src/SolidPilot.UI/Ipc/IpcClient.cs
+Почему затрагивается: Добавление минимального блока/диалога Pairing (список/карточка кандидата с ID и PID/временем
+  обнаружения, кнопки «Запросить Pairing», явный диалог «Подтвердить / Отмена», отображение статуса в процессе /
+  успех / понятный код отказа; AdapterSecret и PairingGrant в UI не поступают)
+────────────────────────────────────────
+Компонент / файлы: UI IPC: src/SolidPilot.Contracts/Ipc/IpcMessageTypes.cs,
+  src/SolidPilot.Contracts/Ipc/IpcPayloads.cs (или новый файл DTO в Contracts/Ipc), словарь IpcMessageCodec, Host
+  src/SolidPilot.ApplicationHost/Ipc/IpcServer.cs и IpcClientSession.cs, вызов в
+  src/SolidPilot.ApplicationHost/Program.cs
+Почему затрагивается: Сейчас словарь типов закрыт; нужны новые MessageType + DTO и передача сервиса
+  Pairing/координатора в IpcClientSession (например через дополнительный необязательный параметр конструктора
+  IpcServer с сохранением старой сигнатуры и позднее связывание после создания pairingCoordinator в Program.cs)
+────────────────────────────────────────
+Компонент / файлы: Обнаружение/удержание кандидата в Host: PilProvisioningCoordinator.cs (или тонкий
+  PairingCandidateRegistry/канал рядом в ApplicationHost.Integration, без изменения логики гранта/секрета)
+Почему затрагивается: Держать живой список кандидатов с проверенным ОС PID и время свежести, выдавать
+  IUserPairingConsent на основе одноразового токена конкретного показанного кандидата и передавать BeginPairingAsync
+  привязку к реальному PID/сокету
+────────────────────────────────────────
+Компонент / файлы: AddIn net48: SwAddinEntry.cs, AddInRuntimeController.cs (+ точечно AddInProvisioningClient.cs при
+  переиспользовании канала)
+Почему затрагивается: Подключение UseSecretStore (чтение своей CM-записи — только чтение, без записи до Pairing),
+  получение/использование адреса локального provisioning-канала без нового T1/T2 handshake и повторная передача
+  AdapterId/AdapterInstanceId тем же процессом
+────────────────────────────────────────
+Компонент / файлы: Тесты (внешние runners без добавления проектов в .sln)
+Почему затрагивается: Проверка ApplicationHost + Contracts в Pil.G1.Contracts.Tests (net10) и AddIn net48 в
+  Pil.G6.AddIn.Tests (для WPF-части UI — см. отдельное замечание ниже в п. 4)
+
+---
+
+3. Минимально необходимое изменение — варианты для вашего решения (самостоятельно не выбираю и не реализую)
+
+Вариант A (рекомендую для обсуждения) — отдельный локальный канал «кандидатов» с удержанием живого сокета от показа до provisioning, вне T1/T2 и Bridge
+
+1. Один новый фиксированный локальный Named Pipe SolidPilot.Pil.PairingCandidates.v1 (тестовый префикс SolidPilot.Test.PairingCandidates.), с ACL текущего пользователя (CurrentUserOnly):
+   - AddIn, только когда у него в store/сессии нет секрета, периодически (с ограниченным пределом/паузой, без fork-шторма) пытается подключиться клиентом к этому известному фиксированному pipe. Наличие секрета AddIn проверяет только через свой ISecretStore32 — ничего не записывает в CM до согласия.
+   - При подключении Host держит этот pipe-сокет открытым и сразу получает реальный PID клиента из ОС (GetNamedPipeClientProcessId + проверка образа SLDWORKS.exe в боевом режиме). Внутри этого сокета AddIn передаёт AdapterId, AdapterInstanceId и интервал жизни своего экземпляра. Поскольку PID из ОС берётся на этом самом сокете, пара (PID из ОС, AdapterId/AdapterInstanceId из этого же сокета) жёстко связана самим транспортным соединением — подделать чужой PID или перепутать процессы невозможно (в рамках модели угроз OQ-V1-01).
+   - Host держит реестр только живых открытых сокетов-кандидатов (при разрыве сокета кандидат сразу исчезает из списка — это не реестр постоянных адаптеров, а временный список ожидающих согласия живых соединений).
+2. Согласие через UI IPC с одноразовым токеном показа (защита от «обнаружение = согласие» и TOCTOU):
+   - UI запрашивает список живых кандидатов (GetPairingCandidates) → Host возвращает для каждого безопасные поля: AdapterId, AdapterInstanceId, PID процесса AddIn, имя/путь образа (SLDWORKS.exe), время обнаружения/свежести и выдаёт одноразовый короткоживущий PromptToken (хранится только в памяти Host, привязан к конкретной четвёрке (AdapterId, AdapterInstanceId, ClientPid, ConnectionGeneration) и TTL, например 120 с). Секретов и грантов в этом ответе нет.
+   - UI показывает пользователю карточку/диалог с этими ID и PID и ждёт явного нажатия «Подтвердить» или «Отмена».
+   - При нажатии UI шлёт StartPairingRequest с PromptToken (и явным выбором пользователя); отдельно доступен CancelPairingRequest. Никакого автоподтверждения нет: если пользователь не нажал «Подтвердить» или закрыл/отменил диалог или токен истёк — отказ.
+3. Подключение реального IUserPairingConsent (устранение null):
+   - В ApplicationHost реализуется UIConfirmedPairingConsent : IUserPairingConsent поверх состояния PromptToken. Внутри PilProvisioningCoordinator.BeginPairingAsync существующий вызов _userConsent.ConfirmPairingAsync(adapterId, adapterInstanceId, ct) вызывает эту реализацию: она проверяет, что токен показа существует, не использован ранее (одноразовый Interlocked/атомарное потребление), не истёк и что adapterId/adapterInstanceId совпадают с привязанными к токену. Отмена пользователем/таймаут/null → возвращается false (PairingConsentDenied Fail-Closed). Повторное Pairing требует получения нового списка/нового показа и нового PromptToken и нового явного нажатия.
+4. Повторная проверка идентичности и выполнение самого provisioning без параллельной реализации:
+   - Секрет и грант передаются по тому же удерживаемому живому сокету кандидата (который ни разу не закрывался с момента показа пользователю — поэтому PID и сокет физически те же самые!). Перед записью секрета в ClientGrant AddIn повторно отправляет в этом сокете свои AdapterId и AdapterInstanceId (и GetNamedPipeClientProcessId на Host повторно сверяется с зафиксированным PID); Host перепроверяет их перед сохранением секретов и перед выдачей DeliverSecret.
+   - Чтобы не дублировать Pairing и сохранить правило п. 4.8 («использовать существующий PilProvisioningCoordinator, не создавать параллельную реализацию Pairing»), в PilProvisioningCoordinator добавляется перегрузка BeginPairingAsync (или параметр-обёртка) для уже открытого проверенного сокета и проверенного кандидата: весь существующий код GrantVault, генерации AdapterSecret, CM-записей, проверки ack, записи PilAdapters, правил отзыва и сообщений PilProvisioningCodec переиспользуется без дублирования (старая перегрузка с pipeName для уже написанных тестов P-4 сохраняется и работает как прежде).
+5. После Complete("Paired") — прежний D.1.6 handshake: AddIn получает секрет через SetProvisionedSecret (без авто-Ready); далее для входа в Ready используется существующий путь Bridge ↔ T1/T2 по D.1.6 (проверка этого шага в изолированных тестах — на существующих изолированных харнессах без живого SOLIDWORKS).
+
+Что потребуется разрешить в Варианте A: это новый фиксированный локальный канал обнаружения/удержания кандидата (по сути лёгкий discovery-handshake кандидата вне T1/T2), поэтому я остановился и жду вашего явного решения по п. 6. Криптография, формат handshake и D.1.6 при этом не меняются, PairingGrant по-прежнему не выходит за пределы локального канала.
+
+Вариант B — «окно ожидания» без предварительного списка: UI сначала открывает окно Pairing, AddIn сам подключается к фиксированному окну, затем второй шаг подтверждения
+
+- UI при запросе Pairing не показывает заранее список найденных адаптеров, а открывает временное окно прослушивания (например 60 с) на том же фиксированном pipe. Пользователь в этот момент уже включил AddIn → AddIn подключается → UI на втором шаге показывает фактически подключившийся экземпляр (ID + PID) и требует явного подтверждения перед продолжением сокета в provisioning.
+- Минимально проще реестра списка (не нужно постоянное фоновое ожидание AddIn вне окна), но не полностью удовлетворяет дословному «отображение информации о конкретном обнаруженном AddIn» как отдельному экрану до запроса — поэтому требует вашего согласия на такой двухшаговый UX.
+
+Вариант C — попытаться обойтись существующими сессиями T1 (LastSession / открытый PilHello в PreAuth)
+
+- Не рекомендую и не считаю выполняющим п. 4.6–4.7 и п. 6: LastSession даёт только открытые самозаявленные ID от уже разорванной PreAuth-сессии, не даёт PID SLDWORKS.exe (даёт PID Bridge), не доказывает живость и не доставляет имя pipe в AddIn. Чтобы сделать его работающим, пришлось бы менять правила PreAuth на T1/T2, держать отказные сессии открытыми и добавлять в handshake новые сообщения/поля — то есть лезть в запрещённые вами границы T1/T2 и рисковать D.1.6. Поэтому этот путь я не выбираю.
+
+---
+
+4. Влияние на P-1 / P-4 и существующие контракты (для рекомендуемого варианта A)
+
+Что останется абсолютно неизменным:
+- D.1.6 и все криптопараметры P-1 (OQ-V1-03): HMAC-SHA256, HKDF-SHA256, модель shared, домены, размеры, nonce, PilProtectedFrame, проверки proof/MAC/sequence, PreAuth handshake на T1/T2.
+- T1/T2, PilBridgeSession, PilBridgeServer модель F-MAJ-02 и код внешнего Bridge G-5 (BridgeRelay, PipeLink, Program.cs Bridge — побайтово не меняются). Bridge по-прежнему ничего не знает про provisioning и грант.
+- PairingGrant — только в локальном Windows Named Pipe канале (в Варианте A — по удерживаемому локальному каналу, вне T1/T2 и не в PilAuthResponse), параметры 256 бит / 300 с / привязка к AdapterId.
+- CLSID C44D1D03-1DD1-4D2B-9C12-495F3E768E68, 4 проекта Solution, .csproj и .sln, 0 новых NuGet, модель безопасности CurrentUserOnly и OQ-V1-01.
+- Bridge Deployment Packaging — не трогается (остаётся задачей P-4.2, как указано в §8). Тесты UI-сценария и AddIn-согласия проверяются на прямом локальном канале без Bridge (после доставки секрета D.1.6-проверка Ready выполняется на существующих изолированных харнессах T2/Bridge).
+
+Что меняется (точечно и с совместимостью):
+1. UI IPC v1 — минимальное обратно совместимое расширение (нужно ваше разрешение, так как ранее UI IPC v1 был заморожен):
+   - добавляются только новые MessageType (PairingCandidatesRequest/PairingCandidatesResponse, StartPairingRequest, CancelPairingRequest/PairingCancelledResponse, PairingCompletedResponse/PairingStatusChanged — точный минимальный набор из 4–5 типов) и новые DTO с отдельным namespace (или расширением карты IpcMessageCodec);
+   - все существующие типы, IpcEnvelope, IpcFraming и их сериализация не меняются; старый клиент, не знающий новые типы, продолжает работать неизменно, а IsKnown для новых типов становится true (прежние тесты групп 1–7 на старые неизвестные строки продолжают проходить, а существующие проверки количества/списка IpcMessageTypes при добавлении типов нужно будет синхронизировать — проверить на preflight реализации и явно отразить в отчёте, как в P-4 с группой 19).
+2. IUserPairingConsent: вместо null в Program.cs передаётся реальная реализация UIConfirmedPairingConsent (одноразовые PromptToken, привязка к ID+PID+поколению сокета, проверка срока жизни и атомарного одноразового использования; невозможность получить/проверить подтверждение → false Fail-Closed). PilProvisioningCoordinator.BeginPairingAsync продолжает вызывать именно IUserPairingConsent и выполнять весь P-4 код гранта/секрета/CM/БД.
+3. Точка входа PilProvisioningCoordinator: добавление варианта запуска на уже открытом и проверенном Stream/кандидате (чтобы секрет шёл в тот же сокет и PID, что видел пользователь, без приёма чужого переподключения с подменённым ClientHello). Существующий контракт и вся логика гранта, хранения, Fail-Closed и отзыва остаются общими — параллельная реализация Pairing не создаётся. Все существующие тесты группы 30 P-4 сохраняются и должны остаться зелёными.
+4. AddIn: в SwAddinEntry/AddInRuntimeController — подключение UseSecretStore и ограниченный фоновый цикл подключения к фиксированному каналу кандидата только когда секрета нет (при наличии секрета в CM работает только штатный путь). В изолированных тестах используются fake-хранилища/бэкенды CM и тестовый префикс pipe — ни реального CM, ни реестра, ни SLDWORKS.exe.
+5. Проверка «UI отображает итоговый результат» в тестах (важная деталь среды): ни один существующий внешний тестовый runner сейчас не ссылается на SolidPilot.UI (WPF net48), а UI собирается полным VS MSBuild. Поэтому предлагаю разделить проверки:
+   - логику состояния экрана/диалога Pairing вынести в тестируемый класс-презентер/модель представления (с обработкой состояний «ожидание кандидатов → показ ID/PID → подтверждено/отменено → выполняется → успех/ошибка с кодом»), проверяемый изолированными тестами без вывода окна на экран пользователя;
+   - сам WPF UI проект проверять сборкой через VS MSBuild (0 ошибок) + проверку биндингов/ресурсов XAML; привязку IpcClient к новым сообщениям проверять интеграционными тестами IPC round-trip между Host и клиентом протокола на уникальных SolidPilot.Test.* pipe.
+   - Если вы предпочитаете не выносить отдельный презентер или хотите ссылку тестового runner на UI.csproj — укажите это в решении (ссылка тестового runner на UI.csproj потребует проверки сборки WPF через VS MSBuild и не добавляет проектов в .sln, но потенциально меняет .csproj внешнего тестового runner — укажите, допустимо ли это, или обойтись проверкой через Host IPC + сборкой UI).
+
+---
+
+Вопросы, на которые жду вашего явного решения (останавливаюсь до ответа)
+
+1. Разрешаете ли ввести один новый фиксированный локальный Named Pipe «кандидатов на Pairing» вне T1/T2 и Bridge (вариант A, с удержанием живого сокета от показа в UI до выдачи секрета, ACL текущего пользователя и проверкой PID/образа SLDWORKS.exe) — то есть то изменение discovery/уведомления, которое п. 6 запрещает делать самостоятельно? Или выбираете вариант B (двухшаговое «окно ожидания»)?
+2. Разрешаете ли минимальное обратно совместимое расширение UI IPC v1 (новые MessageType и новые DTO без секретов/грантов внутри UI IPC, без изменения существующих сообщений, IpcEnvelope и IpcFraming) для запроса кандидатов, передачи явного подтверждения/отмены и показа итогового результата?
+3. Разрешаете ли точечную доработку старта реального AddIn (SwAddinEntry / AddInRuntimeController): установку чтения своей CM-записи через UseSecretStore (только чтение при старте/handshake, без записи до Pairing) и ограниченный цикл подключения к каналу кандидата только в отсутствие секрета?
+4. По проверке пункта «UI корректно отображает итоговый результат» в тестах: согласны ли вы с проверкой через тестируемый класс состояния/презентера + интеграционные тесты UI IPC + сборку WPF через VS MSBuild без вывода окон на экран и без изменения .csproj существующих тестовых runner? Или разрешаете другое?
+
+В текущем состоянии никаких изменений в рабочей копии нет — git status чист, HEAD = 1ce2813d7fd8f0431fffa2fecfdb704ce61a9365. Жду вашего отдельного решения.
