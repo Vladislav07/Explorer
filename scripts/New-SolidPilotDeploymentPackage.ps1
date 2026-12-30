@@ -93,6 +93,62 @@ function Get-OwnershipMarkerPath([string]$targetFull) {
     return (Join-Path $parent ('.' + $leaf + $script:MarkerFileName))
 }
 
+function Test-ReparsePointAttribute([string]$path) {
+    # [IO.File]::GetAttributes reads attributes of the path item ITSELF without traversing into directory targets
+    # (returns 'Directory, ReparsePoint' for junctions). Non-existent path -> false (link target missing does not matter
+    # here: File.GetAttributes throws FileNotFoundException ONLY when path item itself is absent; unexpected IO/access
+    # failures fail closed with throw so cleanup never proceeds under uncertainty).
+    try {
+        $attrs = [IO.File]::GetAttributes($path)
+        return (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+    }
+    catch [IO.FileNotFoundException] { return $false }
+    catch [IO.DirectoryNotFoundException] { return $false }
+    catch {
+        throw "Reparse-point safety check failed reading attributes of '$path': $($_.Exception.Message)"
+    }
+}
+
+function Assert-PackageRootReparseSafe([string]$targetFull, [string]$allowedRoot) {
+    # Refuses (throws) on ANY reparse point among:
+    # 1) PackageRoot itself (if existing);
+    # 2) existing path components of PackageRoot from allowedRoot (inclusive) down to PackageRoot (inclusive);
+    # 3) parent directory containing the ownership marker;
+    # 4) ownership marker itself, if it already exists.
+    # Never follows a reparse point to perform cleanup; pure fail-before-touch check.
+    $full = [IO.Path]::GetFullPath($targetFull).TrimEnd('\')
+    $root = [IO.Path]::GetFullPath($allowedRoot).TrimEnd('\')
+    if (-not $full.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Reparse-point check precondition failed: target is not inside allowed root ($root): $full"
+    }
+
+    $rel = $full.Substring($root.Length).TrimStart('\')
+    $segments = $rel.Split([char[]]@('\'), [StringSplitOptions]::RemoveEmptyEntries)
+    $current = $root
+    $pathsToCheck = New-Object System.Collections.Generic.List[string]
+    $pathsToCheck.Add($current)
+    foreach ($seg in $segments) {
+        $current = Join-Path $current $seg
+        $pathsToCheck.Add($current)
+    }
+
+    foreach ($p in $pathsToCheck) {
+        if (Test-ReparsePointAttribute $p) {
+            throw "REFUSING PackageRoot reparse point (junction/symlink) at path component '$p'. No cleanup or file writes performed."
+        }
+    }
+
+    $markerPath = Get-OwnershipMarkerPath $full
+    $markerParent = [IO.Path]::GetFullPath((Split-Path -Parent $markerPath)).TrimEnd('\')
+    if (Test-ReparsePointAttribute $markerParent) {
+        throw "REFUSING PackageRoot: ownership-marker parent directory is a reparse point: $markerParent. No cleanup or file writes performed."
+    }
+
+    if (Test-ReparsePointAttribute $markerPath) {
+        throw "REFUSING PackageRoot: existing ownership marker is a reparse point (symlink): $markerPath. No overwrite or cleanup performed."
+    }
+}
+
 function Assert-SafePackagePath([string]$targetPath, [string]$repoRoot, [string]$tempRoot) {
     if ([string]::IsNullOrWhiteSpace($targetPath)) { throw 'PackageRoot is empty.' }
     $full = [IO.Path]::GetFullPath($targetPath).TrimEnd('\')
@@ -142,10 +198,20 @@ function Assert-SafePackagePath([string]$targetPath, [string]$repoRoot, [string]
     if (@('artifacts', 'package', '_staging', 'publish', 'bin', 'obj', 'src') -contains $leaf.ToLowerInvariant()) {
         throw "Refusing reserved leaf folder name for PackageRoot: $full"
     }
+
+    # Early reparse-point refusal BEFORE any publish/copy/cleanup work in main workflow.
+    if ($underArtifacts) { $allowedRoot = $artifactsFull } else { $allowedRoot = $tempFull }
+    Assert-PackageRootReparseSafe $full $allowedRoot
+
     return $full
 }
 
 function Reset-OwnedPackageDirectory([string]$targetFull) {
+    $targetFull = [IO.Path]::GetFullPath($targetFull).TrimEnd('\')
+    # Immediate pre-destructive re-verification (also guards against reparse points appearing after early check):
+    # checks target itself, parent dir holding the marker and the marker file itself before ANY removal/write.
+    Assert-PackageRootReparseSafe $targetFull (Split-Path -Parent $targetFull)
+
     $markerPath = Get-OwnershipMarkerPath $targetFull
     if (Test-Path -LiteralPath $targetFull) {
         $item = Get-Item -LiteralPath $targetFull -Force
