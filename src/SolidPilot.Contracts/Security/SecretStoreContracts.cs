@@ -40,6 +40,9 @@ namespace SolidPilot.Contracts.Security
         public const string HostPrefix = "SolidPilot.Pil.Adapter.";
         public const string AddInPrefix = "SolidPilot.Pil.AddIn.Adapter.";
 
+        /// <summary>Fixed versioned CM record holding ONLY the persistent AddIn AdapterId GUID (36 ASCII bytes, no secret).</summary>
+        public const string AddInIdentityTarget = "SolidPilot.Pil.AddIn.AdapterIdentity.v1";
+
         public static string BuildHostTarget(string adapterId)
         {
             if (string.IsNullOrWhiteSpace(adapterId))
@@ -84,7 +87,7 @@ namespace SolidPilot.Contracts.Security
     /// This class is NEVER invoked by P-4 tests — tests inject an in-memory fake ICredentialBackend.
     /// Threat-model boundary (OQ-V1-01): CM does not isolate secrets from a malicious process running as the same Windows user.
     /// </summary>
-    public sealed class WindowsCredentialBackend : ICredentialBackend
+    public sealed class WindowsCredentialBackend : ICredentialBackend, ICredentialStatusBackend
     {
         private const uint CredTypeGeneric = 1;
         private const uint CredPersistLocalMachine = 2;
@@ -171,6 +174,85 @@ namespace SolidPilot.Contracts.Security
             if (string.IsNullOrWhiteSpace(targetName)) throw new ArgumentException("TargetName required.", nameof(targetName));
             if (CredDeleteW(targetName, CredTypeGeneric, 0)) return true;
             return Marshal.GetLastWin32Error() == ErrorNotFound;
+        }
+
+        // ---------------- ICredentialStatusBackend (status-aware, variable-length blobs; never touches real CM in tests) ----------------
+
+        private const uint MaxStatusBlobBytes = 65536;
+
+        public CredentialItemReadResult ReadBlobWithStatus(string targetName)
+        {
+            if (string.IsNullOrWhiteSpace(targetName))
+                return CredentialItemReadResult.Unavailable();
+
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                if (!CredReadW(targetName, CredTypeGeneric, 0, out ptr))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    // NotFound ONLY for genuine ERROR_NOT_FOUND (1168). Every other Win32 error -> Unavailable.
+                    if (err == ErrorNotFound) return CredentialItemReadResult.NotFound();
+                    return CredentialItemReadResult.Unavailable();
+                }
+
+                NativeCredential c = (NativeCredential)Marshal.PtrToStructure(ptr, typeof(NativeCredential));
+                if (c.CredentialBlobSize > MaxStatusBlobBytes) return CredentialItemReadResult.Invalid();
+                if (c.CredentialBlobSize == 0) return CredentialItemReadResult.Found(new byte[0]);
+                if (c.CredentialBlob == IntPtr.Zero) return CredentialItemReadResult.Invalid();
+
+                byte[] bytes = new byte[c.CredentialBlobSize];
+                Marshal.Copy(c.CredentialBlob, bytes, 0, bytes.Length);
+                return CredentialItemReadResult.Found(bytes);
+            }
+            catch
+            {
+                return CredentialItemReadResult.Unavailable(); // catch -> Unavailable, NEVER NotFound
+            }
+            finally
+            {
+                if (ptr != IntPtr.Zero) CredFree(ptr);
+            }
+        }
+
+        public bool WriteBlobWithStatus(string targetName, byte[] blob, string userName)
+        {
+            if (string.IsNullOrWhiteSpace(targetName) || blob == null || blob.Length == 0 || blob.Length > MaxStatusBlobBytes)
+                return false;
+
+            IntPtr blobPtr = IntPtr.Zero;
+            try
+            {
+                blobPtr = Marshal.AllocHGlobal(blob.Length);
+                Marshal.Copy(blob, 0, blobPtr, blob.Length);
+                var c = new NativeCredential
+                {
+                    Flags = 0,
+                    Type = CredTypeGeneric,
+                    TargetName = targetName,
+                    Comment = null,
+                    CredentialBlobSize = (uint)blob.Length,
+                    CredentialBlob = blobPtr,
+                    Persist = CredPersistLocalMachine,
+                    AttributeCount = 0,
+                    Attributes = IntPtr.Zero,
+                    TargetAlias = null,
+                    UserName = string.IsNullOrEmpty(userName) ? "SolidPilot" : userName
+                };
+                return CredWriteW(ref c, 0);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (blobPtr != IntPtr.Zero)
+                {
+                    for (int i = 0; i < blob.Length; i++) Marshal.WriteByte(blobPtr, i, 0);
+                    Marshal.FreeHGlobal(blobPtr);
+                }
+            }
         }
 
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

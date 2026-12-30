@@ -26,6 +26,7 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private ISecretStore32 _secretStore;
         private CancellationTokenSource _candidateCts;
         private Task<AddInCandidateResult> _candidateTask;
+        private AddInCandidateClient _lastCandidateClient;
         private readonly object _candidateStreamGate = new object();
         private Stream _activeCandidateStream;
         private int _started;
@@ -107,6 +108,7 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
                 _candidateCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var client = new AddInCandidateClient(Session, store, options, OnCandidateStreamChanged);
+                _lastCandidateClient = client;
                 CancellationToken token = _candidateCts.Token;
                 _candidateTask = Task.Run(() => client.RunAsync(token));
                 return _candidateTask;
@@ -123,6 +125,9 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         }
 
         public Task<AddInCandidateResult> CandidateModeTask => _candidateTask;
+
+        public bool LastProvisioningStartedAfterConfirmedHeartbeatStop =>
+            _lastCandidateClient != null && _lastCandidateClient.LastProvisioningStartedAfterConfirmedHeartbeatStop;
 
         private void OnCandidateStreamChanged(Stream s)
         {

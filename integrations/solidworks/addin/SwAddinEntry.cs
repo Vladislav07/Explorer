@@ -1,5 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
+using SolidPilot.Contracts.Security;
 using SolidWorks.Interop.swpublished;
 
 [assembly: System.Runtime.InteropServices.ComVisible(false)]
@@ -20,12 +22,15 @@ namespace SolidPilot.Pil.SolidWorksAddIn
     public sealed class SwAddinEntry : ISwAddin
     {
         private AddInRuntimeController _controller;
+        private string _lastIdentityBootstrapErrorCode;
 
         public bool ConnectToSW(object ThisSW, int Cookie)
         {
             AddInRuntimeController.EnsureAssemblyResolveRegistered();
             return ConnectCore(ThisSW, Cookie);
         }
+
+        public string LastIdentityBootstrapErrorCode { get { return _lastIdentityBootstrapErrorCode; } }
 
         public bool DisconnectFromSW()
         {
@@ -42,14 +47,31 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 try { _controller.Stop(); } catch { }
             }
 
-            _controller = new AddInRuntimeController();
-            // P-4.1: production AddIn reads its OWN separate CM record via secret resolver (read-only before Pairing;
-            // secrets are written only inside the approved provisioning flow after explicit user consent).
-            // Candidate mode runs in bounded background loop ONLY while AddIn has no secret.
-            _controller.UseSecretStore(new AddInCredentialSecretStore());
+            // P-4.1.1 Fix A/B: persistent AdapterId bootstrap BEFORE controller/session creation (CM-only, no pipe/SQLite/registry).
+            // Shared WindowsCredentialBackend instance, but three DISTINCT CM records: identity (fixed), AddIn secret, (Host secret on Host).
+            // On any Unavailable/Invalid identity or Unavailable/Invalid secret read: Fail-Closed -> ConnectCore returns false,
+            // no candidate mode and no Pairing; corrupted identity is NEVER auto-replaced.
+            var backend = new WindowsCredentialBackend();
+            var identityStore = new AddInCredentialIdentityStore(backend);
+            var secretStore = new AddInCredentialSecretStore(backend);
+            AddInBootstrapResult bootstrap;
+            try { bootstrap = AddInIdentityBootstrap.ResolveSync(identityStore, secretStore, CancellationToken.None); }
+            catch { bootstrap = null; }
+
+            if (bootstrap == null || !bootstrap.Success || string.IsNullOrEmpty(bootstrap.AdapterId))
+            {
+                _lastIdentityBootstrapErrorCode = bootstrap != null ? bootstrap.ErrorCode : "AdapterIdentityBootstrapFailed";
+                return false;
+            }
+            _lastIdentityBootstrapErrorCode = null;
+
+            _controller = new AddInRuntimeController(null, bootstrap.AdapterId, null);
+            _controller.UseSecretStore(secretStore);
             var source = new SwCadStatusSource(ThisSW);
             bool started = _controller.StartOnCurrentStaThread(source);
-            if (started) _controller.StartCandidateMode();
+            // Candidate mode runs ONLY when identity is confirmed and AdapterSecret is proven NotFound.
+            // When secret is Found (after restart), existing secret is read by session secret resolver on D.1.6 handshake.
+            if (started && bootstrap.CanStartCandidateMode) _controller.StartCandidateMode();
             return started;
         }
 

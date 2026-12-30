@@ -113,6 +113,7 @@ namespace Pil.G6.AddIn.Tests
                 RunGroup("7. Side-effects, registry, DB metadata and process hygiene", TestG6SideEffectsGroup);
                 RunGroup("8. P-4 AddIn provisioning client, secret store and D.1.6 Ready gate", TestP4AddInProvisioningGroup);
                 RunGroup("9. P-4.1 AddIn candidate mode (net48, fake stores, bounded loop, stop after Pairing)", TestP41AddInCandidateModeGroup);
+                RunGroup("10. P-4.1.1 AddIn identity persistence, secret 4-state classification and heartbeat shutdown", TestP411AddInReliabilityGroup);
             }
             catch (Exception ex)
             {
