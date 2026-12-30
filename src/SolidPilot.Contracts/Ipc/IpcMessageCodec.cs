@@ -48,7 +48,11 @@ namespace SolidPilot.Contracts.Ipc
                 { IpcMessageTypes.ConversationRenamed, typeof(RenameConversationResponsePayload) },
                 { IpcMessageTypes.DeleteConversation, typeof(DeleteConversationRequestPayload) },
                 { IpcMessageTypes.ConversationDeleted, typeof(DeleteConversationResponsePayload) },
-                { IpcMessageTypes.PersistenceWarning, typeof(PersistenceWarningPayload) }
+                { IpcMessageTypes.PersistenceWarning, typeof(PersistenceWarningPayload) },
+                { IpcMessageTypes.PairingCandidatesRequest, typeof(EmptyPayload) },
+                { IpcMessageTypes.PairingCandidatesResponse, typeof(PairingCandidatesResponsePayload) },
+                { IpcMessageTypes.PairingDecisionRequest, typeof(PairingDecisionRequestPayload) },
+                { IpcMessageTypes.PairingStatus, typeof(PairingStatusPayload) }
             };
 
         public static IpcEnvelope Create<TPayload>(

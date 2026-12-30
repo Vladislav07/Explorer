@@ -16,6 +16,7 @@ using SolidPilot.ApplicationHost.Persistence;
 using SolidPilot.ApplicationHost.Security;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Contracts.Pil;
+using SolidPilot.Contracts.Pil.Provisioning;
 using SolidPilot.Core.Integration;
 
 namespace SolidPilot.ApplicationHost
@@ -30,6 +31,7 @@ namespace SolidPilot.ApplicationHost
             string bridgePipeName = PilProtocol.HostBridgePipeName;
             string addinPipeName = PilProtocol.SwAddInPipeName;
             string bridgeExePath = null;
+            string candidatePipeName = null;
             for (int i = 0; i < args.Length; i++)
             {
                 if (i + 1 >= args.Length) break;
@@ -48,6 +50,10 @@ namespace SolidPilot.ApplicationHost
                 else if (string.Equals(args[i], "--bridge-exe", StringComparison.OrdinalIgnoreCase))
                 {
                     bridgeExePath = args[i + 1];
+                }
+                else if (string.Equals(args[i], "--candidates-pipe", StringComparison.OrdinalIgnoreCase))
+                {
+                    candidatePipeName = args[i + 1];
                 }
             }
 
@@ -118,9 +124,29 @@ namespace SolidPilot.ApplicationHost
                     var liveCmStore = testBridgeMode ? null : new WindowsCredentialManagerAdapterSecretStore();
                     IAdapterSecretStore bridgeSecretStore = testBridgeMode ? (IAdapterSecretStore)new PilTestFixtureSecretStore() : liveCmStore;
                     var adapterRegistry = connManager != null ? new SqliteAdapterRegistryRepository(connManager) : null;
-                    // Pairing coordinator is NEVER auto-started in Program.cs: user initiation and explicit consent provider
-                    // (null here -> Fail-Closed PairingConsentDenied) come only from a separately authorized user action hook.
-                    var pairingCoordinator = new PilProvisioningCoordinator(adapterRegistry, liveCmStore, null, null);
+                    string effectiveCandidatePipeName = PairingCandidatePipeNames.ResolveDefaultPipeName(bridgePipeName);
+                    if (!string.IsNullOrWhiteSpace(candidatePipeName))
+                    {
+                        try
+                        {
+                            PairingCandidatePipeNames.ValidatePipeName(candidatePipeName);
+                            effectiveCandidatePipeName = candidatePipeName;
+                        }
+                        catch (Exception)
+                        {
+                            DiagnosticLogger.Write("candidate_pipe_invalid", "Pairing", null, "Invalid --candidates-pipe override ignored.");
+                        }
+                    }
+
+                    // P-4.1: real UI-backed IUserPairingConsent (one-time PromptToken tickets, never null).
+                    // Pairing runs only when the user explicitly confirms a concrete candidate from UI.
+                    var uiPairingConsent = new UIConfirmedPairingConsent();
+                    var pairingCoordinator = new PilProvisioningCoordinator(adapterRegistry, liveCmStore, uiPairingConsent, null);
+                    var candidateRegistry = new PairingCandidateRegistry(pairingCoordinator, uiPairingConsent, new PairingCandidateServerOptions(), null);
+                    uiPairingConsent.SetCandidateGenerationValidator(candidateRegistry.IsCandidateGenerationValid);
+                    server.PairingUiService = new PairingUiIpcService(candidateRegistry);
+                    CancellationTokenSource candidateCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token);
+                    Task candidatesTask = RunCandidateServerSafelyAsync(candidateRegistry, effectiveCandidatePipeName, candidateCts.Token);
                     IPairingConsentProvider bridgeConsent = testBridgeMode
                         ? new TestOnlyPairingConsentProvider(bridgePipeName)
                         : pairingCoordinator.CreateSessionConsentProvider();
@@ -183,10 +209,14 @@ namespace SolidPilot.ApplicationHost
                     {
                         // P-2 requirement: _stopping flag is set BEFORE closing IPC / bridgeCts and before initiating Bridge termination.
                         try { bridgeProcessController.BeginGracefulStop(); } catch { }
+                        try { candidateCts.Cancel(); } catch { }
+                        try { candidateRegistry.Dispose(); } catch { }
                         try { bridgeCts.Cancel(); } catch { }
                         try { await bridgeProcessController.StopAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
                         try { await Task.WhenAny(bridgeTask, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false); } catch { }
+                        try { await Task.WhenAny(candidatesTask, Task.Delay(TimeSpan.FromSeconds(3))).ConfigureAwait(false); } catch { }
                         try { pairingCoordinator.Dispose(); } catch { }
+                        try { candidateCts.Dispose(); } catch { }
                         bridgeCts.Dispose();
                         bridgeProcessController.Dispose();
                     }
@@ -204,6 +234,26 @@ namespace SolidPilot.ApplicationHost
                 }
             }
         }
+        private static async Task RunCandidateServerSafelyAsync(
+            PairingCandidateRegistry registry,
+            string candidatePipeName,
+            CancellationToken token)
+        {
+            // Own error boundary: discovery listener failure never stops UI Chat or Host.
+            try
+            {
+                await registry.RunServerAsync(candidatePipeName, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                try { DiagnosticLogger.Write("candidate_server_error", "Pairing", null, ex.GetType().Name); } catch { }
+                Console.Error.WriteLine("[Host] Pairing candidate listener stopped on error (" + ex.GetType().Name + ") — Pairing unavailable; AI Chat continues.");
+            }
+        }
+
         private static async Task RunBridgeIntegrationSafelyAsync(
             PilBridgeServer bridgeServer,
             BridgeProcessController bridgeProcess,

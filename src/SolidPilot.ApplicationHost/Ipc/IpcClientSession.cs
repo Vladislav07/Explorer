@@ -8,6 +8,7 @@ using SolidPilot.ApplicationHost.AI;
 using SolidPilot.ApplicationHost.Chat;
 using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.ApplicationHost.Conversations;
+using SolidPilot.ApplicationHost.Integration;
 using SolidPilot.ApplicationHost.Context;
 using SolidPilot.Core.Context;
 using SolidPilot.ApplicationHost.Persistence;
@@ -33,6 +34,7 @@ namespace SolidPilot.ApplicationHost.Ipc
         private readonly CancellationTokenSource _sessionCts = new CancellationTokenSource();
         private readonly ChatCommandProcessor _chatProcessor;
         private readonly ConversationIpcHandler _conversationHandler;
+        private readonly PairingUiIpcService _pairingUiService;
         private readonly ConcurrentDictionary<string, byte> _chatRequestIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, byte> _explicitCancelRequests = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
@@ -45,10 +47,12 @@ namespace SolidPilot.ApplicationHost.Ipc
             KimiProviderOptions kimiOptions = null,
             ConversationPersistenceService persistence = null,
             ModelContextLimitResolver modelLimits = null,
-            ITokenEstimator remoteTokenEstimator = null)
+            ITokenEstimator remoteTokenEstimator = null,
+            PairingUiIpcService pairingUiService = null)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             _hostShutdownCts = hostShutdownCts ?? throw new ArgumentNullException(nameof(hostShutdownCts));
+            _pairingUiService = pairingUiService;
             _chatProcessor = llmProvider != null && kimiOptions != null
                 ? new ChatCommandProcessor(llmProvider, kimiOptions, persistence, modelLimits, remoteTokenEstimator)
                 : null;
@@ -180,6 +184,30 @@ namespace SolidPilot.ApplicationHost.Ipc
         {
             try
             {
+                if (PairingUiIpcService.IsPairingUiType(envelope.MessageType))
+                {
+                    if (_pairingUiService != null &&
+                        await _pairingUiService.TryHandleAsync(envelope, SendAsync, runningTasks, _sessionCts.Token, hostShutdownToken).ConfigureAwait(false))
+                    {
+                        return false;
+                    }
+                    if (_pairingUiService == null)
+                    {
+                        await SendAsync(IpcMessageCodec.Create(
+                            IpcMessageTypes.PairingStatus,
+                            envelope.RequestId,
+                            PairingUiIpcService.UnavailableStatus(null))).ConfigureAwait(false);
+                        return false;
+                    }
+                }
+                else if (envelope.MessageType == IpcMessageTypes.CancelRequest && _pairingUiService != null)
+                {
+                    if (await _pairingUiService.TryHandleAsync(envelope, SendAsync, runningTasks, _sessionCts.Token, hostShutdownToken).ConfigureAwait(false))
+                    {
+                        return false;
+                    }
+                }
+
                 if (_conversationHandler != null &&
                     await _conversationHandler.TryHandleAsync(envelope, SendAsync).ConfigureAwait(false))
                 {

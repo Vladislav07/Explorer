@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.IO.Pipes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -41,23 +42,8 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                     client = new NamedPipeClientStream(".", _provisioningPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
                     await client.ConnectAsync(linkedCts.Token).ConfigureAwait(false);
 
-                    return await ProvisioningClientCore.RunOverStreamAsync(
-                        client,
-                        _session.AdapterId,
-                        _session.AdapterInstanceId,
-                        sessionId,
-                        (adapterId, secret, ct) => SecretStoreSync.SaveAndVerifyAsync(_secretStore, adapterId, secret, ct),
-                        async (adapterId, ct) =>
-                        {
-                            try { return await _secretStore.DeleteSecretAsync(adapterId, ct).ConfigureAwait(false); }
-                            catch { return false; }
-                        },
-                        secret =>
-                        {
-                            _session.SetProvisionedSecret(secret);
-                            return Task.CompletedTask;
-                        },
-                        linkedCts.Token).ConfigureAwait(false);
+                    return await RunOverConnectedStreamAsync(
+                        client, _session.AdapterId, _session.AdapterInstanceId, sessionId, _session, _secretStore, linkedCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -72,6 +58,41 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                     if (client != null) { try { client.Dispose(); } catch { } }
                 }
             }
+        }
+
+        /// <summary>
+        /// Shared execution of provisioning on an already open local stream (used by ProvisionAsync and by the
+        /// approved candidate connection — single provisioning client implementation, no duplicated secret logic).
+        /// </summary>
+        public static Task<ProvisioningClientResult> RunOverConnectedStreamAsync(
+            Stream stream,
+            string adapterId,
+            string adapterInstanceId,
+            string sessionId,
+            AddInSessionState session,
+            ISecretStore32 secretStore,
+            CancellationToken cancellationToken)
+        {
+            if (session == null) throw new ArgumentNullException(nameof(session));
+            if (secretStore == null) throw new ArgumentNullException(nameof(secretStore));
+
+            return ProvisioningClientCore.RunOverStreamAsync(
+                stream,
+                adapterId,
+                adapterInstanceId,
+                sessionId,
+                (id, secret, ct) => SecretStoreSync.SaveAndVerifyAsync(secretStore, id, secret, ct),
+                async (id, ct) =>
+                {
+                    try { return await secretStore.DeleteSecretAsync(id, ct).ConfigureAwait(false); }
+                    catch { return false; }
+                },
+                secret =>
+                {
+                    session.SetProvisionedSecret(secret);
+                    return Task.CompletedTask;
+                },
+                cancellationToken);
         }
     }
 }

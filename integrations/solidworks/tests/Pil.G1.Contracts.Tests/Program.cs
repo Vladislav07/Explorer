@@ -99,6 +99,8 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("29. G-5 F-MIN-02 Suspended/loss, PilCancelOperation, PilLinkEvent, T2/T1 loss and abrupt Bridge crash lifecycle", TestG5LossCancelCrashAndFMin02Group);
             RunGroup("30. P-4 Pairing provisioning over local Named Pipe, CM stores (fakes), Fail-Closed and Revoke", TestP4PairingProvisioningGroup);
             RunGroup("31. P-4 Bridge Lifecycle standard path, 5-file check, _stopping order, monitor and stop bounds", TestP4BridgeLifecycleGroup);
+            RunGroup("32. P-4.1 Pairing discovery, OS PID/image verification, PromptToken rules and pre-provisioning identity re-check", TestP41PairingDiscoveryAndTokenGroup);
+            RunGroup("33. P-4.1 Pairing UI IPC integration, PairingUiPresenter, secret hygiene, regressions and WPF XAML checks", TestP41EndToEndUiIpcAndPresenterGroup);
 
             // Restore environment and verify the user's real DB (if any) was never modified.
             Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);

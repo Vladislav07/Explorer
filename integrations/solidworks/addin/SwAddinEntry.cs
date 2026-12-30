@@ -43,8 +43,14 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             }
 
             _controller = new AddInRuntimeController();
+            // P-4.1: production AddIn reads its OWN separate CM record via secret resolver (read-only before Pairing;
+            // secrets are written only inside the approved provisioning flow after explicit user consent).
+            // Candidate mode runs in bounded background loop ONLY while AddIn has no secret.
+            _controller.UseSecretStore(new AddInCredentialSecretStore());
             var source = new SwCadStatusSource(ThisSW);
-            return _controller.StartOnCurrentStaThread(source);
+            bool started = _controller.StartOnCurrentStaThread(source);
+            if (started) _controller.StartCandidateMode();
+            return started;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

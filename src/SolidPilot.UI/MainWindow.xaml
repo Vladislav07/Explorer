@@ -187,17 +187,44 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
-                    <StackPanel Grid.Row="0" Margin="0,0,0,6">
+                    <StackPanel Grid.Row="0" Margin="0,0,0,8">
+                        <TextBlock Text="SOLIDWORKS Pairing (явное согласие):" FontSize="11" FontWeight="Bold" Margin="0,0,0,3" />
+                        <WrapPanel Margin="0,0,0,4">
+                            <Button x:Name="FindPairingCandidatesButton" Content="Найти AddIn" Width="95" Height="25" Margin="0,0,4,3" Click="FindPairingCandidatesButton_Click" />
+                            <Button x:Name="ConfirmPairingButton" Content="Подтвердить Pairing" Width="140" Height="25" Margin="0,0,4,3" IsEnabled="False" Click="ConfirmPairingButton_Click" />
+                            <Button x:Name="CancelPairingPromptButton" Content="Отменить подтверждение" Width="160" Height="25" Margin="0,0,0,3" IsEnabled="False" Click="CancelPairingPromptButton_Click" />
+                        </WrapPanel>
+                        <ListBox x:Name="PairingCandidatesListBox" MaxHeight="115" Margin="0,0,0,4" SelectionChanged="PairingCandidatesListBox_SelectionChanged" ScrollViewer.VerticalScrollBarVisibility="Auto">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="1">
+                                        <TextBlock Text="{Binding AdapterId}" FontWeight="SemiBold" FontSize="10" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding AdapterInstanceId}" FontSize="9" Foreground="#455A64" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="10">
+                                            <Run Text="PID: " />
+                                            <Run Text="{Binding ClientProcessId}" />
+                                            <Run Text=" · " />
+                                            <Run Text="{Binding ImageName}" />
+                                        </TextBlock>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="PairingStatusText" Text="Pairing не запрошен." FontSize="10" Foreground="#37474F" TextWrapping="Wrap" Margin="0,0,0,4" />
+                        <Button x:Name="CancelActivePairingButton" Content="Прервать выполняющийся Pairing" Width="220" Height="25" HorizontalAlignment="Left" IsEnabled="False" Click="CancelActivePairingButton_Click" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="1" Margin="0,0,0,6">
                         <TextBlock Text="Длительная тестовая операция IPC:" FontSize="11" FontWeight="Bold" />
                         <TextBlock x:Name="OperationStateText" Text="Длительная операция не запущена" Margin="0,3,0,3" Foreground="#37474F" FontSize="11" TextWrapping="Wrap" />
                         <ProgressBar x:Name="OperationProgressBar" Height="10" Minimum="0" Maximum="100" Value="0" />
                     </StackPanel>
-                    <TextBlock Grid.Row="1" Text="Журнал технических событий (без ключей и промптов):" FontSize="11" FontWeight="Bold" Margin="0,0,0,4" />
+                    <TextBlock Grid.Row="2" Text="Журнал технических событий (без ключей и промптов):" FontSize="11" FontWeight="Bold" Margin="0,0,0,4" />
                     <TextBox x:Name="LogTextBox"
-                             Grid.Row="2"
+                             Grid.Row="3"
                              IsReadOnly="True"
                              AcceptsReturn="True"
                              TextWrapping="Wrap"
@@ -205,7 +232,7 @@
                              FontFamily="Consolas"
                              FontSize="11"
                              Background="#FFFFFF" />
-                    <TextBlock Grid.Row="3" Margin="0,5,0,0" Foreground="#607D8B" FontSize="10" TextWrapping="Wrap"
+                    <TextBlock Grid.Row="4" Margin="0,5,0,0" Foreground="#607D8B" FontSize="10" TextWrapping="Wrap"
                                Text="История диалогов хранится в SQLite внутри Application Host и восстанавливается после перезапуска UI и Host." />
                 </Grid>
             </Border>

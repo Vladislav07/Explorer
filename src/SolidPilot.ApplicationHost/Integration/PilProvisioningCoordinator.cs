@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using SolidPilot.ApplicationHost.Diagnostics;
 using SolidPilot.ApplicationHost.Security;
+using SolidPilot.Contracts.Ipc;
 using SolidPilot.Contracts.Pil;
 using SolidPilot.Contracts.Pil.E2E;
 using SolidPilot.Contracts.Pil.Provisioning;
@@ -146,12 +147,121 @@ namespace SolidPilot.ApplicationHost.Integration
             CancellationToken cancellationToken = default(CancellationToken))
         {
             options = options ?? new PilProvisioningServerOptions();
+            PairingOperationResult precheckFail = await ValidateAndConfirmConsentAsync(adapterId, adapterInstanceId, provisioningPipeName, cancellationToken).ConfigureAwait(false);
+            if (precheckFail != null) return precheckFail;
 
+            TimeSpan timeout = ResolveTimeout(options);
+            try
+            {
+                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token))
+                {
+                    linkedCts.CancelAfter(timeout);
+                    string existingCreated = await DisableExistingTrustForRePairingAsync(adapterId, linkedCts.Token).ConfigureAwait(false);
+
+                    using (var server = new NamedPipeServerStream(
+                        provisioningPipeName,
+                        PipeDirection.InOut,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
+                    using (linkedCts.Token.Register(delegate { try { server.Dispose(); } catch { } }))
+                    {
+                        await server.WaitForConnectionAsync(linkedCts.Token).ConfigureAwait(false);
+                        return await RunConnectedExchangeCoreAsync(
+                            server, adapterId, adapterInstanceId, options, null, null, false, existingCreated, cancellationToken, linkedCts.Token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                await CleanupAfterFailureAsync(adapterId, false).ConfigureAwait(false);
+                TryLog("pairing_timeout", "OperationTimeout");
+                return Fail(PilErrorCodes.OperationTimeout, PairingSaveTimeoutCapMessage, null);
+            }
+            catch (Exception ex)
+            {
+                await CleanupAfterFailureAsync(adapterId, false).ConfigureAwait(false);
+                TryLog("pairing_failed", ex.GetType().Name);
+                return Fail("StorageUnavailable", "Provisioning failed closed (" + ex.GetType().Name + ").", null);
+            }
+        }
+
+        /// <summary>
+        /// P-4.1 entry point for an ALREADY connected, OS-PID-verified and HELD OPEN local candidate Named Pipe stream.
+        /// Runs the EXACT same centralized provisioning/grant/store logic as BeginPairingAsync (no parallel implementation):
+        /// - requires non-null IUserPairingConsent and positive confirmation;
+        /// - requires expectedClientPidFromOs (OS PID observed at discovery) to match current OS client PID of this pipe;
+        /// - re-verifies OS PID/image and invokes preSecretIdentityRecheckAsync immediately before writing AdapterSecret;
+        /// - skips at most a few trailing CandidateHeartbeat frames left in flight before CandidateApproved;
+        /// - does NOT dispose connectedServerStream (caller owns lifetime) so Abort frames reach a live peer.
+        /// </summary>
+        public async Task<PairingOperationResult> BeginPairingOnConnectedStreamAsync(
+            string adapterId,
+            string adapterInstanceId,
+            NamedPipeServerStream connectedServerStream,
+            int expectedClientPidFromOs,
+            PilProvisioningServerOptions options = null,
+            Func<CancellationToken, Task<bool>> preSecretIdentityRecheckAsync = null,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            options = options ?? new PilProvisioningServerOptions();
+            if (connectedServerStream == null || expectedClientPidFromOs <= 0)
+                return Fail("InvalidPayload", "Connected server stream or verified client PID missing (Fail-Closed).", null);
+
+            PairingOperationResult precheckFail = await ValidateAndConfirmConsentAsync(adapterId, adapterInstanceId, null, cancellationToken).ConfigureAwait(false);
+            if (precheckFail != null) return precheckFail;
+
+            try
+            {
+                if (!connectedServerStream.IsConnected)
+                    return Fail("PairingTransportClosed", "Candidate stream is already disconnected (Fail-Closed).", null);
+            }
+            catch
+            {
+                return Fail("PairingTransportClosed", "Candidate stream state could not be verified (Fail-Closed).", null);
+            }
+
+            try
+            {
+                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token))
+                {
+                    string existingCreated = await DisableExistingTrustForRePairingAsync(adapterId, linkedCts.Token).ConfigureAwait(false);
+                    PairingOperationResult r = await RunConnectedExchangeCoreAsync(
+                        connectedServerStream, adapterId, adapterInstanceId, options, expectedClientPidFromOs,
+                        preSecretIdentityRecheckAsync, true, existingCreated, cancellationToken, linkedCts.Token).ConfigureAwait(false);
+                    return r;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                await CleanupAfterFailureAsync(adapterId, false).ConfigureAwait(false);
+                TryLog("pairing_timeout", "OperationTimeout");
+                return Fail(PilErrorCodes.OperationTimeout, PairingSaveTimeoutCapMessage, null);
+            }
+            catch (Exception ex)
+            {
+                await CleanupAfterFailureAsync(adapterId, false).ConfigureAwait(false);
+                TryLog("pairing_failed", ex.GetType().Name);
+                return Fail("StorageUnavailable", "Provisioning failed closed (" + ex.GetType().Name + ").", null);
+            }
+        }
+
+        private static TimeSpan ResolveTimeout(PilProvisioningServerOptions options)
+        {
+            return options.ExchangeTimeout > TimeSpan.Zero && options.ExchangeTimeout < TimeSpan.FromSeconds(120)
+                ? options.ExchangeTimeout
+                : TimeSpan.FromSeconds(30);
+        }
+
+        private async Task<PairingOperationResult> ValidateAndConfirmConsentAsync(
+            string adapterId, string adapterInstanceId, string provisioningPipeNameOrNull, CancellationToken cancellationToken)
+        {
             try
             {
                 PilProvisioningPipeNames.RequireCanonicalGuid(adapterId, "adapterId");
                 PilProvisioningPipeNames.RequireCanonicalGuid(adapterInstanceId, "adapterInstanceId");
-                PilProvisioningPipeNames.ValidatePipeNameForProvisioning(provisioningPipeName);
+                if (provisioningPipeNameOrNull != null)
+                    PilProvisioningPipeNames.ValidatePipeNameForProvisioning(provisioningPipeNameOrNull);
             }
             catch (Exception)
             {
@@ -178,204 +288,256 @@ namespace SolidPilot.ApplicationHost.Integration
                 TryLog("pairing_consent_denied", "ConsentDenied");
                 return Fail(PilIntegrationErrorCodes.PairingConsentDenied, "Explicit user confirmation was not given for this AddIn instance.", null);
             }
+            return null;
+        }
 
+        private async Task<string> DisableExistingTrustForRePairingAsync(string adapterId, CancellationToken ct)
+        {
+            PilAdapterRecord existing = await _registry.GetAdapterAsync(adapterId, ct).ConfigureAwait(false);
+            string existingCreated = existing != null ? existing.CreatedUtc : null;
+            if (existing != null && !string.Equals(existing.Status, PilAdapterStatuses.Revoked, StringComparison.Ordinal))
+            {
+                await _registry.SetAdapterStatusAsync(adapterId, PilAdapterStatuses.Revoked, ct).ConfigureAwait(false);
+            }
+            return existingCreated;
+        }
+
+        /// <summary>
+        /// Centralized P-4 provisioning exchange on an already connected local server pipe stream.
+        /// Caller retains pipe lifetime; Abort frames are written while stream is still open.
+        /// </summary>
+        private async Task<PairingOperationResult> RunConnectedExchangeCoreAsync(
+            NamedPipeServerStream server,
+            string adapterId,
+            string adapterInstanceId,
+            PilProvisioningServerOptions options,
+            int? expectedClientPidFromOs,
+            Func<CancellationToken, Task<bool>> preSecretIdentityRecheckAsync,
+            bool skipLeadingHeartbeats,
+            string existingCreated,
+            CancellationToken cancellationToken,
+            CancellationToken? exchangeTokenOverride = null)
+        {
             string sessionId = null;
             string grantToken = null;
             bool hostSecretWritten = false;
             byte[] secret = null;
+            TimeSpan timeout = ResolveTimeout(options);
 
-            TimeSpan timeout = options.ExchangeTimeout > TimeSpan.Zero && options.ExchangeTimeout < TimeSpan.FromSeconds(120)
-                ? options.ExchangeTimeout
-                : TimeSpan.FromSeconds(30);
-
-            try
+            using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, exchangeTokenOverride ?? cancellationToken))
             {
-                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token))
+                linkedCts.CancelAfter(timeout);
+                try
                 {
-                    linkedCts.CancelAfter(timeout);
-
-                    // Re-pairing: disable existing Active trust BEFORE replacing secrets (Fail-Closed if interrupted mid-way).
-                    PilAdapterRecord existing = await _registry.GetAdapterAsync(adapterId, linkedCts.Token).ConfigureAwait(false);
-                    string existingCreated = existing != null ? existing.CreatedUtc : null;
-                    if (existing != null && !string.Equals(existing.Status, PilAdapterStatuses.Revoked, StringComparison.Ordinal))
+                    string clientCheckCode;
+                    if (!VerifyClientProcess(server, options, out clientCheckCode))
                     {
-                        await _registry.SetAdapterStatusAsync(adapterId, PilAdapterStatuses.Revoked, linkedCts.Token).ConfigureAwait(false);
+                        // Untrusted client process gets immediate pipe close with ZERO bytes written (no Abort payload, grant or secret).
+                        TryLog("pairing_client_process_rejected", clientCheckCode);
+                        return Fail(clientCheckCode, "Provisioning client process verification failed (Fail-Closed).", sessionId);
                     }
 
-                    using (var server = new NamedPipeServerStream(
-                        provisioningPipeName,
-                        PipeDirection.InOut,
-                        1,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
-                    using (linkedCts.Token.Register(delegate { try { server.Dispose(); } catch { } }))
+                    int initialPid = TryGetClientPid(server);
+                    if (expectedClientPidFromOs.HasValue && initialPid != expectedClientPidFromOs.Value)
                     {
-                        await server.WaitForConnectionAsync(linkedCts.Token).ConfigureAwait(false);
-
-                        // Exchange runs INSIDE using(server) so Abort frames are written on the still-open pipe before close.
-                        try
-                        {
-                            string clientCheckCode;
-                            if (!VerifyClientProcess(server, options, out clientCheckCode))
-                            {
-                                // Untrusted client process gets immediate pipe close with ZERO bytes written (no Abort payload, grant or secret).
-                                TryLog("pairing_client_process_rejected", clientCheckCode);
-                                return Fail(clientCheckCode, "Provisioning client process verification failed (Fail-Closed).", sessionId);
-                            }
-
-                            // 1) ClientHello — verify exact AdapterId and AdapterInstanceId before issuing grant.
-                            PilProvisioningEnvelope hello = await PilProvisioningCodec.ReadAsync(server, linkedCts.Token).ConfigureAwait(false);
-                            if (hello == null) throw new ProvisionAbortException("PairingTransportClosed");
-                            if (!string.Equals(hello.MessageKind, PilProvisioningMessageKinds.ClientHello, StringComparison.Ordinal))
-                                throw new ProvisionAbortException("InvalidPayload");
-                            if (!string.Equals(hello.AdapterId, adapterId, StringComparison.Ordinal)
-                                || !string.Equals(hello.AdapterInstanceId, adapterInstanceId, StringComparison.Ordinal))
-                                throw new ProvisionAbortException("AdapterInstanceMismatch");
-
-                            sessionId = hello.SessionId;
-                            // Issue fresh one-time PairingGrant bound to (AdapterId, AdapterInstanceId, SessionId) ONLY now.
-                            grantToken = _grants.CreateGrant(adapterId, adapterInstanceId, sessionId);
-
-                            string serverNonce = PilCryptoPrimitives.GenerateBase64UrlRandom32();
-                            await PilProvisioningCodec.WriteAsync(server, new PilProvisioningEnvelope
-                            {
-                                Version = PilProvisioningCodec.ProtocolVersion,
-                                MessageKind = PilProvisioningMessageKinds.ServerChallenge,
-                                SessionId = sessionId,
-                                AdapterId = adapterId,
-                                AdapterInstanceId = adapterInstanceId,
-                                GrantToken = grantToken,
-                                ServerNonce = serverNonce
-                            }, linkedCts.Token).ConfigureAwait(false);
-
-                            // 2) ClientGrant — one-time atomic redemption in THIS local provisioning session only.
-                            PilProvisioningEnvelope grantMsg = await PilProvisioningCodec.ReadAsync(server, linkedCts.Token).ConfigureAwait(false);
-                            if (grantMsg == null) throw new ProvisionAbortException("PairingTransportClosed");
-                            if (!string.Equals(grantMsg.MessageKind, PilProvisioningMessageKinds.ClientGrant, StringComparison.Ordinal))
-                                throw new ProvisionAbortException("InvalidPayload");
-                            RequireIds(grantMsg, sessionId, adapterId, adapterInstanceId);
-                            if (!string.Equals(grantMsg.ServerNonce, serverNonce, StringComparison.Ordinal))
-                                throw new ProvisionAbortException(PilErrorCodes.PairingGrantInvalid);
-
-                            try
-                            {
-                                _grants.Redeem(grantMsg.GrantToken, adapterId, adapterInstanceId, sessionId);
-                            }
-                            catch (PilIntegrationException pex) when (pex.Code == PilErrorCodes.PairingGrantInvalid || pex.Code == PilErrorCodes.PairingGrantExpired)
-                            {
-                                throw new ProvisionAbortException(pex.Code);
-                            }
-
-                            // 3) Host generates 32-byte AdapterSecret (CSPRNG) and persists/verifies its own CM record FIRST.
-                            secret = PilTestSecretFixture.GenerateRandomSecret32();
-                            bool hostSaved;
-                            try { hostSaved = await SecretStoreSync.SaveAndVerifyAsync(_hostSecretStore, adapterId, secret, linkedCts.Token).ConfigureAwait(false); }
-                            catch { hostSaved = false; }
-                            if (!hostSaved) throw new ProvisionAbortException("StorageUnavailable");
-                            hostSecretWritten = true;
-
-                            await PilProvisioningCodec.WriteAsync(server, new PilProvisioningEnvelope
-                            {
-                                Version = PilProvisioningCodec.ProtocolVersion,
-                                MessageKind = PilProvisioningMessageKinds.DeliverSecret,
-                                SessionId = sessionId,
-                                AdapterId = adapterId,
-                                AdapterInstanceId = adapterInstanceId,
-                                SecretB64Url = PilCryptoPrimitives.EncodeBase64Url(secret)
-                            }, linkedCts.Token).ConfigureAwait(false);
-
-                            // 4) AddIn acknowledges verified local save.
-                            PilProvisioningEnvelope ack = await PilProvisioningCodec.ReadAsync(server, linkedCts.Token).ConfigureAwait(false);
-                            if (ack == null) throw new ProvisionAbortException("StorageUnavailable");
-                            if (!string.Equals(ack.MessageKind, PilProvisioningMessageKinds.ClientSecretAck, StringComparison.Ordinal))
-                                throw new ProvisionAbortException("InvalidPayload");
-                            RequireIds(ack, sessionId, adapterId, adapterInstanceId);
-                            if (!ack.Saved || string.IsNullOrWhiteSpace(ack.SecretSha256B64Url)
-                                || !string.Equals(ack.SecretSha256B64Url, PilProvisioningCodec.ComputeSha256B64Url(secret), StringComparison.Ordinal))
-                                throw new ProvisionAbortException("StorageUnavailable");
-
-                            // 5) Only after BOTH copies verified: persist Active in PilAdapters and verify read-back.
-                            await _registry.SaveAdapterAsync(new PilAdapterRecord
-                            {
-                                AdapterId = adapterId,
-                                AdapterKind = "solidworks",
-                                Status = PilAdapterStatuses.Active,
-                                CreatedUtc = existingCreated,
-                                UpdatedUtc = null
-                            }, linkedCts.Token).ConfigureAwait(false);
-
-                            PilAdapterRecord check = await _registry.GetAdapterAsync(adapterId, linkedCts.Token).ConfigureAwait(false);
-                            if (check == null || !string.Equals(check.Status, PilAdapterStatuses.Active, StringComparison.Ordinal))
-                                throw new ProvisionAbortException("StorageUnavailable");
-
-                            await PilProvisioningCodec.WriteAsync(server, new PilProvisioningEnvelope
-                            {
-                                Version = PilProvisioningCodec.ProtocolVersion,
-                                MessageKind = PilProvisioningMessageKinds.Complete,
-                                SessionId = sessionId,
-                                AdapterId = adapterId,
-                                AdapterInstanceId = adapterInstanceId,
-                                Status = PilProvisioningMessageKinds.StatusPaired
-                            }, linkedCts.Token).ConfigureAwait(false);
-                            await Task.Delay(50).ConfigureAwait(false); // drain grace before closing pipe so client reads Complete first
-
-                            _inMemoryRevoked.TryRemove(adapterId, out _);
-                            TryLog("pairing_completed", "Paired");
-
-                            return new PairingOperationResult
-                            {
-                                Success = true,
-                                Status = PilProvisioningMessageKinds.StatusPaired,
-                                ErrorCode = null,
-                                Message = "Pairing provisioning completed locally. AddIn reaches Ready only after D.1.6 E2E handshake.",
-                                PairingId = sessionId
-                            };
-                        }
-                        catch (ProvisionAbortException abort)
-                        {
-                            await TryWriteAbortOnStreamAsync(server, sessionId ?? Guid.NewGuid().ToString("D"), adapterId, adapterInstanceId, abort.Code).ConfigureAwait(false);
-                            await Task.Delay(30).ConfigureAwait(false);
-                            await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
-                            TryLog("pairing_failed", abort.Code);
-                            return Fail(abort.Code, "Pairing failed closed (" + abort.Code + ").", sessionId);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            await TryWriteAbortOnStreamAsync(server, sessionId ?? Guid.NewGuid().ToString("D"), adapterId, adapterInstanceId, "OperationTimeout").ConfigureAwait(false);
-                            await Task.Delay(30).ConfigureAwait(false);
-                            await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
-                            TryLog("pairing_timeout", "OperationTimeout");
-                            return Fail(PilErrorCodes.OperationTimeout, PairingSaveTimeoutCapMessage, sessionId);
-                        }
-                        catch (Exception ex)
-                        {
-                            await TryWriteAbortOnStreamAsync(server, sessionId ?? Guid.NewGuid().ToString("D"), adapterId, adapterInstanceId, "StorageUnavailable").ConfigureAwait(false);
-                            await Task.Delay(30).ConfigureAwait(false);
-                            await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
-                            TryLog("pairing_failed", ex.GetType().Name);
-                            return Fail("StorageUnavailable", "Provisioning failed closed (" + ex.GetType().Name + ").", sessionId);
-                        }
+                        TryLog("pairing_client_pid_binding_failed", "PidMismatch");
+                        return Fail(PilErrorCodes.PermissionDenied, "Connected client PID differs from OS-verified candidate PID (Fail-Closed).", sessionId);
                     }
+
+                    // 1) ClientHello — verify exact AdapterId and AdapterInstanceId before issuing grant.
+                    PilProvisioningEnvelope hello;
+                    if (skipLeadingHeartbeats)
+                    {
+                        hello = await ReadClientHelloSkippingHeartbeatsAsync(server, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        hello = await PilProvisioningCodec.ReadAsync(server, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    if (hello == null) throw new ProvisionAbortException("PairingTransportClosed");
+                    if (!string.Equals(hello.MessageKind, PilProvisioningMessageKinds.ClientHello, StringComparison.Ordinal))
+                        throw new ProvisionAbortException("InvalidPayload");
+                    if (!string.Equals(hello.AdapterId, adapterId, StringComparison.Ordinal)
+                        || !string.Equals(hello.AdapterInstanceId, adapterInstanceId, StringComparison.Ordinal))
+                        throw new ProvisionAbortException("AdapterInstanceMismatch");
+
+                    sessionId = hello.SessionId;
+                    // Issue fresh one-time PairingGrant bound to (AdapterId, AdapterInstanceId, SessionId) ONLY now.
+                    grantToken = _grants.CreateGrant(adapterId, adapterInstanceId, sessionId);
+
+                    string serverNonce = PilCryptoPrimitives.GenerateBase64UrlRandom32();
+                    await PilProvisioningCodec.WriteAsync(server, new PilProvisioningEnvelope
+                    {
+                        Version = PilProvisioningCodec.ProtocolVersion,
+                        MessageKind = PilProvisioningMessageKinds.ServerChallenge,
+                        SessionId = sessionId,
+                        AdapterId = adapterId,
+                        AdapterInstanceId = adapterInstanceId,
+                        GrantToken = grantToken,
+                        ServerNonce = serverNonce
+                    }, linkedCts.Token).ConfigureAwait(false);
+
+                    // 2) ClientGrant — one-time atomic redemption in THIS local provisioning session only.
+                    PilProvisioningEnvelope grantMsg = await PilProvisioningCodec.ReadAsync(server, linkedCts.Token).ConfigureAwait(false);
+                    if (grantMsg == null) throw new ProvisionAbortException("PairingTransportClosed");
+                    if (!string.Equals(grantMsg.MessageKind, PilProvisioningMessageKinds.ClientGrant, StringComparison.Ordinal))
+                        throw new ProvisionAbortException("InvalidPayload");
+                    RequireIds(grantMsg, sessionId, adapterId, adapterInstanceId);
+                    if (!string.Equals(grantMsg.ServerNonce, serverNonce, StringComparison.Ordinal))
+                        throw new ProvisionAbortException(PilErrorCodes.PairingGrantInvalid);
+
+                    try
+                    {
+                        _grants.Redeem(grantMsg.GrantToken, adapterId, adapterInstanceId, sessionId);
+                    }
+                    catch (PilIntegrationException pex) when (pex.Code == PilErrorCodes.PairingGrantInvalid || pex.Code == PilErrorCodes.PairingGrantExpired)
+                    {
+                        throw new ProvisionAbortException(pex.Code);
+                    }
+
+                    // 2b) P-4.1 mandatory identity re-verification IMMEDIATELY BEFORE secret persistence & delivery:
+                    // OS client PID of this live pipe + expected PID from OS at discovery + caller's live candidate check.
+                    int preSecretPid = TryGetClientPid(server);
+                    if (preSecretPid <= 0 || preSecretPid != initialPid
+                        || (expectedClientPidFromOs.HasValue && preSecretPid != expectedClientPidFromOs.Value))
+                    {
+                        throw new ProvisionAbortException("CandidateIdentityChanged");
+                    }
+                    if (preSecretIdentityRecheckAsync != null)
+                    {
+                        bool stillSameCandidate;
+                        try { stillSameCandidate = await preSecretIdentityRecheckAsync(linkedCts.Token).ConfigureAwait(false); }
+                        catch { stillSameCandidate = false; }
+                        if (!stillSameCandidate) throw new ProvisionAbortException("CandidateIdentityChanged");
+                    }
+
+                    // 3) Host generates 32-byte AdapterSecret (CSPRNG) and persists/verifies its own CM record FIRST.
+                    secret = PilTestSecretFixture.GenerateRandomSecret32();
+                    bool hostSaved;
+                    try { hostSaved = await SecretStoreSync.SaveAndVerifyAsync(_hostSecretStore, adapterId, secret, linkedCts.Token).ConfigureAwait(false); }
+                    catch { hostSaved = false; }
+                    if (!hostSaved) throw new ProvisionAbortException("StorageUnavailable");
+                    hostSecretWritten = true;
+
+                    await PilProvisioningCodec.WriteAsync(server, new PilProvisioningEnvelope
+                    {
+                        Version = PilProvisioningCodec.ProtocolVersion,
+                        MessageKind = PilProvisioningMessageKinds.DeliverSecret,
+                        SessionId = sessionId,
+                        AdapterId = adapterId,
+                        AdapterInstanceId = adapterInstanceId,
+                        SecretB64Url = PilCryptoPrimitives.EncodeBase64Url(secret)
+                    }, linkedCts.Token).ConfigureAwait(false);
+
+                    // 4) AddIn acknowledges verified local save.
+                    PilProvisioningEnvelope ack = await PilProvisioningCodec.ReadAsync(server, linkedCts.Token).ConfigureAwait(false);
+                    if (ack == null) throw new ProvisionAbortException("StorageUnavailable");
+                    if (!string.Equals(ack.MessageKind, PilProvisioningMessageKinds.ClientSecretAck, StringComparison.Ordinal))
+                        throw new ProvisionAbortException("InvalidPayload");
+                    RequireIds(ack, sessionId, adapterId, adapterInstanceId);
+                    if (!ack.Saved || string.IsNullOrWhiteSpace(ack.SecretSha256B64Url)
+                        || !string.Equals(ack.SecretSha256B64Url, PilProvisioningCodec.ComputeSha256B64Url(secret), StringComparison.Ordinal))
+                        throw new ProvisionAbortException("StorageUnavailable");
+
+                    // 5) Only after BOTH copies verified: persist Active in PilAdapters and verify read-back.
+                    await _registry.SaveAdapterAsync(new PilAdapterRecord
+                    {
+                        AdapterId = adapterId,
+                        AdapterKind = "solidworks",
+                        Status = PilAdapterStatuses.Active,
+                        CreatedUtc = existingCreated,
+                        UpdatedUtc = null
+                    }, linkedCts.Token).ConfigureAwait(false);
+
+                    PilAdapterRecord check = await _registry.GetAdapterAsync(adapterId, linkedCts.Token).ConfigureAwait(false);
+                    if (check == null || !string.Equals(check.Status, PilAdapterStatuses.Active, StringComparison.Ordinal))
+                        throw new ProvisionAbortException("StorageUnavailable");
+
+                    await PilProvisioningCodec.WriteAsync(server, new PilProvisioningEnvelope
+                    {
+                        Version = PilProvisioningCodec.ProtocolVersion,
+                        MessageKind = PilProvisioningMessageKinds.Complete,
+                        SessionId = sessionId,
+                        AdapterId = adapterId,
+                        AdapterInstanceId = adapterInstanceId,
+                        Status = PilProvisioningMessageKinds.StatusPaired
+                    }, linkedCts.Token).ConfigureAwait(false);
+                    await Task.Delay(50).ConfigureAwait(false); // drain grace before closing pipe so client reads Complete first
+
+                    _inMemoryRevoked.TryRemove(adapterId, out _);
+                    TryLog("pairing_completed", "Paired");
+
+                    return new PairingOperationResult
+                    {
+                        Success = true,
+                        Status = PilProvisioningMessageKinds.StatusPaired,
+                        ErrorCode = null,
+                        Message = "Pairing provisioning completed locally. AddIn reaches Ready only after D.1.6 E2E handshake.",
+                        PairingId = sessionId
+                    };
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
-                TryLog("pairing_timeout", "OperationTimeout");
-                return Fail(PilErrorCodes.OperationTimeout, PairingSaveTimeoutCapMessage, sessionId);
-            }
-            catch (Exception ex)
-            {
-                await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
-                TryLog("pairing_failed", ex.GetType().Name);
-                return Fail("StorageUnavailable", "Provisioning failed closed (" + ex.GetType().Name + ").", sessionId);
-            }
+                catch (ProvisionAbortException abort)
+                {
+                    await TryWriteAbortOnStreamAsync(server, sessionId ?? Guid.NewGuid().ToString("D"), adapterId, adapterInstanceId, abort.Code).ConfigureAwait(false);
+                    await Task.Delay(30).ConfigureAwait(false);
+                    await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
+                    TryLog("pairing_failed", abort.Code);
+                    return Fail(abort.Code, "Pairing failed closed (" + abort.Code + ").", sessionId);
+                }
+                catch (OperationCanceledException)
+                {
+                    await TryWriteAbortOnStreamAsync(server, sessionId ?? Guid.NewGuid().ToString("D"), adapterId, adapterInstanceId, "OperationTimeout").ConfigureAwait(false);
+                    await Task.Delay(30).ConfigureAwait(false);
+                    await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
+                    TryLog("pairing_timeout", "OperationTimeout");
+                    return Fail(PilErrorCodes.OperationTimeout, PairingSaveTimeoutCapMessage, sessionId);
+                }
+                catch (Exception ex)
+                {
+                    await TryWriteAbortOnStreamAsync(server, sessionId ?? Guid.NewGuid().ToString("D"), adapterId, adapterInstanceId, "StorageUnavailable").ConfigureAwait(false);
+                    await Task.Delay(30).ConfigureAwait(false);
+                    await CleanupAfterFailureAsync(adapterId, hostSecretWritten).ConfigureAwait(false);
+                    TryLog("pairing_failed", ex.GetType().Name);
+                    return Fail("StorageUnavailable", "Provisioning failed closed (" + ex.GetType().Name + ").", sessionId);
+                }
             finally
             {
                 // Revoke any UNREDEEMED grant of this session immediately so it can never be replayed into another pipe session.
                 if (sessionId != null) _grants.InvalidateSession(sessionId);
                 if (secret != null) Array.Clear(secret, 0, secret.Length);
                 grantToken = null;
+            }
+        }
+        }
+
+        private static async Task<PilProvisioningEnvelope> ReadClientHelloSkippingHeartbeatsAsync(Stream stream, CancellationToken token)
+        {
+            int skipped = 0;
+            while (true)
+            {
+                byte[] raw = await IpcFraming.ReadFrameAsync(stream, token).ConfigureAwait(false);
+                if (raw == null) return null;
+                try
+                {
+                    PilProvisioningEnvelope prov = PilProvisioningCodec.Decode(raw);
+                    if (string.Equals(prov.MessageKind, PilProvisioningMessageKinds.ClientHello, StringComparison.Ordinal)) return prov;
+                    return prov;
+                }
+                catch (InvalidDataException)
+                {
+                    // Not a provisioning frame — allow only trailing CandidateHeartbeat frames during handoff.
+                }
+                try
+                {
+                    PairingCandidateEnvelope cand = PairingCandidateCodec.Decode(raw);
+                    if (string.Equals(cand.Kind, PairingCandidateMessageKinds.CandidateHeartbeat, StringComparison.Ordinal)
+                        && ++skipped <= 8)
+                        continue;
+                }
+                catch (InvalidDataException)
+                {
+                }
+                throw new ProvisionAbortException("InvalidPayload");
             }
         }
 
@@ -499,7 +661,7 @@ namespace SolidPilot.ApplicationHost.Integration
             }
         }
 
-        private static bool VerifyClientProcess(NamedPipeServerStream server, PilProvisioningServerOptions options, out string failureCode)
+        internal static bool VerifyClientProcess(NamedPipeServerStream server, PilProvisioningServerOptions options, out string failureCode)
         {
             failureCode = PilErrorCodes.PermissionDenied;
             int pid = TryGetClientPid(server);
@@ -526,7 +688,7 @@ namespace SolidPilot.ApplicationHost.Integration
             return true;
         }
 
-        private static int TryGetClientPid(NamedPipeServerStream server)
+        internal static int TryGetClientPid(NamedPipeServerStream server)
         {
             try
             {
@@ -537,7 +699,7 @@ namespace SolidPilot.ApplicationHost.Integration
             return 0;
         }
 
-        private static string TryGetProcessImagePath(int pid)
+        internal static string TryGetProcessImagePath(int pid)
         {
             IntPtr handle = IntPtr.Zero;
             try

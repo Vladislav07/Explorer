@@ -24,6 +24,10 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private AddInStaDispatcher _dispatcher;
         private ICadStatusSource _source;
         private ISecretStore32 _secretStore;
+        private CancellationTokenSource _candidateCts;
+        private Task<AddInCandidateResult> _candidateTask;
+        private readonly object _candidateStreamGate = new object();
+        private Stream _activeCandidateStream;
         private int _started;
         private int _stopped;
 
@@ -78,6 +82,61 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             }
             var client = new AddInProvisioningClient(provisioningPipeName, Session, store);
             return client.ProvisionAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// Runs AddIn candidate mode on a background thread pool task (never blocks STA or SOLIDWORKS UI thread).
+        /// Only runs when a secret store is configured and no secret is present. Single-flight: repeated calls while
+        /// an instance is running return the same Task. Stops completely after successful provisioning.
+        /// </summary>
+        public Task<AddInCandidateResult> StartCandidateMode(AddInCandidateOptions options = null, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            ISecretStore32 store = _secretStore;
+            if (store == null)
+            {
+                return Task.FromResult(new AddInCandidateResult { Success = false, StopReason = "StorageUnavailable", LastErrorCode = "StorageUnavailable", Message = "AddIn secret store is not configured." });
+            }
+
+            lock (_lifecycleGate)
+            {
+                if (Volatile.Read(ref _stopped) == 1)
+                    return Task.FromResult(new AddInCandidateResult { Success = false, StopReason = "Stopped", LastErrorCode = "OperationCanceled", Message = "Controller is stopped." });
+
+                if (_candidateTask != null && !_candidateTask.IsCompleted)
+                    return _candidateTask;
+
+                _candidateCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var client = new AddInCandidateClient(Session, store, options, OnCandidateStreamChanged);
+                CancellationToken token = _candidateCts.Token;
+                _candidateTask = Task.Run(() => client.RunAsync(token));
+                return _candidateTask;
+            }
+        }
+
+        public bool IsCandidateModeRunning
+        {
+            get
+            {
+                Task<AddInCandidateResult> t = _candidateTask;
+                return t != null && !t.IsCompleted;
+            }
+        }
+
+        public Task<AddInCandidateResult> CandidateModeTask => _candidateTask;
+
+        private void OnCandidateStreamChanged(Stream s)
+        {
+            lock (_candidateStreamGate)
+            {
+                _activeCandidateStream = s;
+                bool cancelRequested = Volatile.Read(ref _stopped) == 1
+                    || (_candidateCts != null && _candidateCts.IsCancellationRequested);
+                if (s != null && cancelRequested)
+                {
+                    try { s.Dispose(); } catch { }
+                    if (ReferenceEquals(_activeCandidateStream, s)) _activeCandidateStream = null;
+                }
+            }
         }
 
         /// <summary>
@@ -306,6 +365,16 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         public void Stop()
         {
             if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
+            CancellationTokenSource cts = _candidateCts;
+            if (cts != null) { try { cts.Cancel(); } catch { } }
+            lock (_candidateStreamGate)
+            {
+                if (_activeCandidateStream != null)
+                {
+                    try { _activeCandidateStream.Dispose(); } catch { }
+                    _activeCandidateStream = null;
+                }
+            }
             try { Session.BeginStopping(); } catch { }
             AddInPipeServer ps = PipeServer;
             if (ps != null)

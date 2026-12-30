@@ -9,6 +9,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using SolidPilot.Contracts.Ipc;
+using SolidPilot.Contracts.Integration;
 using SolidPilot.UI.Ipc;
 
 namespace SolidPilot.UI
@@ -18,6 +19,8 @@ namespace SolidPilot.UI
         private readonly string _pipeName = IpcDefaults.PipeName;
         private readonly HostProcessManager _hostManager = new HostProcessManager();
         private readonly IpcClient _ipc = new IpcClient();
+        private readonly PairingUiPresenter _pairingPresenter = new PairingUiPresenter();
+        private bool _syncingPairingSelection;
         private readonly ObservableCollection<ChatMessageItem> _chatItems = new ObservableCollection<ChatMessageItem>();
         private readonly ObservableCollection<ConversationListItem> _conversationItems = new ObservableCollection<ConversationListItem>();
         private string _uiConversationId;
@@ -1072,11 +1075,24 @@ namespace SolidPilot.UI
                     {
                         var p = IpcMessageCodec.GetPayload<OperationFailedPayload>(envelope);
                         Log("Host вернул ошибку [" + p.ErrorCode + "]: " + p.Message);
+                        if (_pairingPresenter.ApplyOperationFailure(envelope.RequestId, p.ErrorCode, p.Message))
+                        {
+                            SyncPairingControls();
+                        }
                         if (envelope.RequestId == _activeOperationId)
                         {
                             _activeOperationId = null;
                             OperationStateText.Text = "Операция завершилась с ошибкой (" + p.ErrorCode + ")";
                             UpdateButtons();
+                        }
+                    }
+                    else if (envelope.MessageType == IpcMessageTypes.PairingStatus)
+                    {
+                        var ps = IpcMessageCodec.GetPayload<PairingStatusPayload>(envelope);
+                        if (_pairingPresenter.ApplyPairingStatus(envelope.RequestId, ps))
+                        {
+                            SyncPairingControls();
+                            Log("Pairing: " + ps.Outcome + (string.IsNullOrWhiteSpace(ps.ErrorCode) ? "" : " [" + ps.ErrorCode + "]") + ". " + (ps.Message ?? ""));
                         }
                     }
                     else if (envelope.MessageType == IpcMessageTypes.ChatStreamChunk)
@@ -1241,6 +1257,132 @@ namespace SolidPilot.UI
             _chatCancelPending = false;
         }
 
+        // ---------------- P-4.1 SOLIDWORKS Pairing UI handlers (never display or handle AdapterSecret/PairingGrant) ----------------
+
+        private async void FindPairingCandidatesButton_Click(object sender, RoutedEventArgs e)
+        {
+            string refreshRequestId = Guid.NewGuid().ToString("N");
+            try
+            {
+                await EnsureHostAndConnectionAsync();
+                _pairingPresenter.BeginRefreshCandidates(refreshRequestId);
+                SyncPairingControls();
+
+                PairingCandidatesResponsePayload response = await _ipc.GetPairingCandidatesAsync(refreshRequestId, CancellationToken.None);
+                if (_pairingPresenter.ApplyCandidatesResponse(refreshRequestId, response))
+                    SyncPairingControls();
+            }
+            catch (Exception ex)
+            {
+                Log("Ошибка обнаружения кандидатов Pairing: " + ex.Message);
+                _pairingPresenter.ApplyOperationFailure(refreshRequestId, "PairingDiscoveryError", ex.Message);
+                SyncPairingControls();
+            }
+        }
+
+        private void PairingCandidatesListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_syncingPairingSelection) return;
+            var item = PairingCandidatesListBox.SelectedItem as PairingCandidateInfo;
+            if (item != null && _pairingPresenter.SelectCandidate(item.AdapterInstanceId, item.ConnectionGeneration))
+            {
+                ConfirmPairingButton.IsEnabled = _pairingPresenter.CanConfirm;
+                CancelPairingPromptButton.IsEnabled = _pairingPresenter.CanCancelPrompt;
+                PairingStatusText.Text = _pairingPresenter.StatusText;
+            }
+        }
+
+        private async void ConfirmPairingButton_Click(object sender, RoutedEventArgs e)
+        {
+            string requestId = null;
+            try
+            {
+                PairingDecisionRequestPayload payload;
+                // ONLY explicit user button click reaches here with approved: true (never auto-confirmed on discovery).
+                if (!_pairingPresenter.TryCreateDecisionPayload(true, out requestId, out payload)) return;
+                SyncPairingControls();
+                await EnsureHostAndConnectionAsync();
+                await _ipc.SendPairingDecisionAsync(payload, requestId, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                Log("Ошибка отправки решения Pairing: " + ex.Message);
+                if (!string.IsNullOrEmpty(requestId))
+                    _pairingPresenter.ApplyOperationFailure(requestId, "PairingIpcError", ex.Message);
+                SyncPairingControls();
+            }
+        }
+
+        private async void CancelPairingPromptButton_Click(object sender, RoutedEventArgs e)
+        {
+            string requestId = null;
+            try
+            {
+                PairingDecisionRequestPayload payload;
+                if (!_pairingPresenter.TryCreateDecisionPayload(false, out requestId, out payload)) return;
+                SyncPairingControls();
+                await EnsureHostAndConnectionAsync();
+                await _ipc.SendPairingDecisionAsync(payload, requestId, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                Log("Ошибка отправки отмены Pairing: " + ex.Message);
+                if (!string.IsNullOrEmpty(requestId))
+                    _pairingPresenter.ApplyOperationFailure(requestId, "PairingIpcError", ex.Message);
+                SyncPairingControls();
+            }
+        }
+
+        private async void CancelActivePairingButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string target = _pairingPresenter.ActivePairingRequestId;
+                if (string.IsNullOrWhiteSpace(target)) return;
+                await EnsureHostAndConnectionAsync();
+                await _ipc.CancelPairingAsync(target, CancellationToken.None);
+                Log("Запрошена отмена активного Pairing на Host (CancelRequest).");
+            }
+            catch (Exception ex)
+            {
+                Log("Ошибка отмены активного Pairing: " + ex.Message);
+            }
+        }
+
+        private void SyncPairingControls()
+        {
+            _syncingPairingSelection = true;
+            try
+            {
+                PairingCandidatesListBox.ItemsSource = _pairingPresenter.Candidates;
+                if (!string.IsNullOrEmpty(_pairingPresenter.SelectedAdapterInstanceId))
+                {
+                    foreach (object obj in PairingCandidatesListBox.Items)
+                    {
+                        var c = obj as PairingCandidateInfo;
+                        if (c != null && string.Equals(c.AdapterInstanceId, _pairingPresenter.SelectedAdapterInstanceId, StringComparison.Ordinal)
+                            && c.ConnectionGeneration == _pairingPresenter.SelectedConnectionGeneration)
+                        {
+                            PairingCandidatesListBox.SelectedItem = c;
+                            break;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _syncingPairingSelection = false;
+            }
+
+            ConfirmPairingButton.IsEnabled = _pairingPresenter.CanConfirm;
+            CancelPairingPromptButton.IsEnabled = _pairingPresenter.CanCancelPrompt;
+            CancelActivePairingButton.IsEnabled = _pairingPresenter.CanCancelInFlight;
+            FindPairingCandidatesButton.IsEnabled = _pairingPresenter.Phase != PairingUiPhases.PairingInProgress
+                && _pairingPresenter.Phase != PairingUiPhases.LoadingCandidates
+                && _pairingPresenter.Phase != PairingUiPhases.ConfirmingDecision;
+            PairingStatusText.Text = _pairingPresenter.StatusText;
+        }
+
         private void ShowChatError(string message)
         {
             ChatErrorTextBlock.Text = message;
@@ -1263,6 +1405,8 @@ namespace SolidPilot.UI
                 }
 
                 Log("IPC-соединение разорвано: " + reason);
+                _pairingPresenter.ApplyTransportFailure(reason);
+                SyncPairingControls();
                 IpcStatusText.Text = "Отключено";
                 if (_activeOperationId != null)
                 {

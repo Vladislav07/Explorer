@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Threading;
 using System.Threading.Tasks;
 using SolidPilot.ApplicationHost.AI;
+using SolidPilot.ApplicationHost.Integration;
 using SolidPilot.ApplicationHost.Configuration;
 using SolidPilot.ApplicationHost.Persistence;
 using SolidPilot.ApplicationHost.Context;
@@ -24,6 +25,9 @@ namespace SolidPilot.ApplicationHost.Ipc
         private readonly ConversationPersistenceService _persistence;
         private readonly ModelContextLimitResolver _modelLimits;
         private readonly ITokenEstimator _remoteTokenEstimator;
+
+        /// <summary>Optional Pairing UI service, bound late after integration components are constructed (P-4.1).</summary>
+        public PairingUiIpcService PairingUiService { get; set; }
 
         public IpcServer(
             string pipeName,
@@ -109,7 +113,7 @@ namespace SolidPilot.ApplicationHost.Ipc
 
                     Console.WriteLine("[Host] Client connected.");
 
-                    var session = new IpcClientSession(serverStream, _hostShutdownCts, _llmProvider, _kimiOptions, _persistence, _modelLimits, _remoteTokenEstimator);
+                    var session = new IpcClientSession(serverStream, _hostShutdownCts, _llmProvider, _kimiOptions, _persistence, _modelLimits, _remoteTokenEstimator, PairingUiService);
                     try
                     {
                         await session.RunAsync(shutdownToken).ConfigureAwait(false);

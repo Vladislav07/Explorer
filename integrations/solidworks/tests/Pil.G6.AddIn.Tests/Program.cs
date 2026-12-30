@@ -112,6 +112,7 @@ namespace Pil.G6.AddIn.Tests
                 RunGroup("6. Production AddIn end-to-end with external Bridge G-5 process", TestG6WithExternalBridgeGroup);
                 RunGroup("7. Side-effects, registry, DB metadata and process hygiene", TestG6SideEffectsGroup);
                 RunGroup("8. P-4 AddIn provisioning client, secret store and D.1.6 Ready gate", TestP4AddInProvisioningGroup);
+                RunGroup("9. P-4.1 AddIn candidate mode (net48, fake stores, bounded loop, stop after Pairing)", TestP41AddInCandidateModeGroup);
             }
             catch (Exception ex)
             {

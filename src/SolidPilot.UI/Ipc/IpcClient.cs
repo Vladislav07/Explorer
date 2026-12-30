@@ -286,6 +286,31 @@ namespace SolidPilot.UI.Ipc
                 cancellationToken);
         }
 
+        public Task<PairingCandidatesResponsePayload> GetPairingCandidatesAsync(string requestId, CancellationToken cancellationToken)
+        {
+            return SendRequestAsync<PairingCandidatesResponsePayload>(
+                IpcMessageTypes.PairingCandidatesRequest,
+                requestId,
+                new EmptyPayload(),
+                IpcMessageTypes.PairingCandidatesResponse,
+                TimeSpan.FromSeconds(15),
+                null,
+                cancellationToken);
+        }
+
+        public Task SendPairingDecisionAsync(PairingDecisionRequestPayload payload, string requestId, CancellationToken cancellationToken)
+        {
+            return SendEnvelopeAsync(IpcMessageCodec.Create(
+                IpcMessageTypes.PairingDecisionRequest,
+                requestId,
+                payload), cancellationToken);
+        }
+
+        public Task CancelPairingAsync(string targetRequestId, CancellationToken cancellationToken)
+        {
+            return CancelOperationAsync(targetRequestId, cancellationToken);
+        }
+
         public async Task SendEnvelopeAsync(IpcEnvelope envelope, CancellationToken cancellationToken)
         {
             if (!IsConnected)
@@ -415,6 +440,8 @@ namespace SolidPilot.UI.Ipc
                     return IpcMessageCodec.Create(messageType, requestId, (RenameConversationRequestPayload)payload, conversationId);
                 case IpcMessageTypes.DeleteConversation:
                     return IpcMessageCodec.Create(messageType, requestId, (DeleteConversationRequestPayload)payload, conversationId);
+                case IpcMessageTypes.PairingCandidatesRequest:
+                    return IpcMessageCodec.Create(messageType, requestId, (EmptyPayload)payload, conversationId);
                 default:
                     throw new ArgumentException("Unsupported client request message type: " + messageType);
             }

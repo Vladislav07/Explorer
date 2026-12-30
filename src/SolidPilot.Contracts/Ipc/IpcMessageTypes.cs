@@ -17,6 +17,8 @@ namespace SolidPilot.Contracts.Ipc
         public const string GetConversation = "GetConversation";
         public const string RenameConversation = "RenameConversation";
         public const string DeleteConversation = "DeleteConversation";
+        public const string PairingCandidatesRequest = "PairingCandidatesRequest";
+        public const string PairingDecisionRequest = "PairingDecisionRequest";
 
         // Host -> UI
         public const string PingResponse = "PingResponse";
@@ -36,6 +38,8 @@ namespace SolidPilot.Contracts.Ipc
         public const string ConversationRenamed = "ConversationRenamed";
         public const string ConversationDeleted = "ConversationDeleted";
         public const string PersistenceWarning = "PersistenceWarning";
+        public const string PairingCandidatesResponse = "PairingCandidatesResponse";
+        public const string PairingStatus = "PairingStatus";
 
         public static bool IsKnown(string messageType)
         {
@@ -72,6 +76,10 @@ namespace SolidPilot.Contracts.Ipc
                 case ConversationRenamed:
                 case ConversationDeleted:
                 case PersistenceWarning:
+                case PairingCandidatesRequest:
+                case PairingDecisionRequest:
+                case PairingCandidatesResponse:
+                case PairingStatus:
                     return true;
                 default:
                     return false;
