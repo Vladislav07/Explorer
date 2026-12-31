@@ -8,9 +8,8 @@ using System.Threading;
 namespace SolidPilot.ApplicationHost.Diagnostics
 {
     /// <summary>
-    /// P-8.6.1 result of DiagnosticLogger.FlushDiagnostics (internal to ApplicationHost, not part of public Contracts).
-    /// Flush returns Success ONLY when every event enqueued before the Flush call completed a write attempt AND
-    /// no write failures or drops were observed since the previous non-successful Flush report.
+    /// Result of DiagnosticLogger.FlushDiagnostics (lives in ApplicationHost assembly, NOT part of public Contracts).
+    /// Unchanged from P-8.6.1 (names and numeric values preserved for compatibility).
     /// </summary>
     public enum FlushDiagnosticsResult
     {
@@ -26,10 +25,11 @@ namespace SolidPilot.ApplicationHost.Diagnostics
     /// <summary>
     /// Minimal local diagnostic journal for technical errors (category, HTTP status, provider error type, error class).
     /// Never writes API keys, Authorization headers or full prompt/conversation content.
-    /// P-8.6.1: bounded in-memory queue (DropNewest overflow policy, bounded enqueue lock wait, never blocks PIL).
-    /// Background writer writes batches only while holding the inter-process named mutex (never writes without ownership),
-    /// counts Written vs Failed vs MutexFailed vs Dropped separately (never increments Written in finally), and FlushDiagnostics
-    /// reports actual outcome with a bounded timeout. ProcessExit performs a bounded drain.
+    /// P-8.6.1: bounded queue (DropNewest), fail-closed named mutex ownership (never writes without mutex), separate counters.
+    /// P-8.6.2: per-call sequence-boundary flush semantics WITHOUT a shared consumable error watermark. Each write attempt
+    /// gets a monotonic sequence number and publishes its actual outcome into a fixed ring. Each Flush snapshots boundarySeq
+    /// at entry and accumulates the outcome of seq in [1..boundarySeq] ONLY into its own local state: parallel and repeated
+    /// Flush calls never hide errors from each other, and events with seq > boundarySeq never contaminate an earlier Flush.
     /// </summary>
     public static class DiagnosticLogger
     {
@@ -44,30 +44,57 @@ namespace SolidPilot.ApplicationHost.Diagnostics
         private const int EnqueueLockTimeoutMilliseconds = 10;
         private const int MutexWaitTimeoutMilliseconds = 1500;
 
+        // Per-sequence outcome ring (seqlock-published by sequence tag).
+        private const int OutcomeRingCapacity = 32768;
+        private const int OutcomeNone = 0;
+        private const int OutcomeWritten = 1;
+        private const int OutcomeWriteError = 2;
+        private const int OutcomeDirectoryUnavailable = 3;
+        private const int OutcomeMutexUnavailable = 4;
+        private const int OutcomeDropped = 5;
+
         private enum BatchWriteOutcome
         {
-            Written = 0,
-            WriteError = 1,
-            DirectoryUnavailable = 2,
-            MutexUnavailable = 3
+            // Numeric values intentionally match ring outcome codes.
+            Written = 1,
+            WriteError = 2,
+            DirectoryUnavailable = 3,
+            MutexUnavailable = 4
+        }
+
+        private sealed class PendingLine
+        {
+            public readonly byte[] Bytes;
+            public readonly long Seq;
+
+            public PendingLine(byte[] bytes, long seq)
+            {
+                Bytes = bytes;
+                Seq = seq;
+            }
         }
 
         private static readonly object Sync = new object();
-        private static readonly Queue<byte[]> PendingLines = new Queue<byte[]>();
+        private static readonly Queue<PendingLine> PendingLines = new Queue<PendingLine>();
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
-        // Monotonic counters (updated via Interlocked; read via Interlocked.Read).
-        private static long _enqueuedCount;     // events actually enqueued (reached background queue)
+        // Monotonic per-process sequence of write requests accepted for logging (dir != null).
+        private static long _seqCounter;
+
+        // Outcome ring: a slot is valid for sequence s iff RingSeqTag[s % N] == s and RingOutcome[s % N] != 0.
+        private static readonly long[] RingSeqTag = new long[OutcomeRingCapacity];
+        private static readonly int[] RingOutcome = new int[OutcomeRingCapacity];
+
+        // Monotonic diagnostic counters (Interlocked). Never used by Flush to decide pass/fail.
+        private static long _enqueuedCount;     // events actually enqueued into background queue
         private static long _completedCount;    // events whose write attempt finished (written + failed + mutex-failed)
-        private static long _writtenCount;      // events successfully written AND flushed to file (never incremented on failure)
+        private static long _writtenCount;      // events successfully written AND flushed (never incremented on failure)
         private static long _writeFailedCount;  // events failed due to directory unavailable or file I/O error
         private static long _mutexFailureCount; // events NOT written because mutex was unavailable / timed out
         private static long _droppedCount;      // events dropped before enqueue (queue full / enqueue lock timeout)
         private static long _abandonedMutexCount;
 
-        // Failure reporting watermark so Flush reports failures/drops since last reported Flush (no sticky stale error).
-        private static long _failureEpoch;
-        private static long _reportedFailureEpoch;
+        // Informational last-observed failure kind only; NEVER read by FlushDiagnostics.
         private static int _lastFailureKindValue = (int)FlushDiagnosticsResult.Success;
 
         private static bool _writerStarted;
@@ -82,7 +109,7 @@ namespace SolidPilot.ApplicationHost.Diagnostics
             }
             catch
             {
-                // F-03 fail-closed: if mutex cannot be created, file writes are NEVER attempted without it.
+                // Fail-closed: if mutex cannot be created, file writes are NEVER attempted without it.
                 _writeMutex = null;
             }
 
@@ -148,6 +175,8 @@ namespace SolidPilot.ApplicationHost.Diagnostics
         public static long DroppedCount { get { return Interlocked.Read(ref _droppedCount); } }
         public static long AbandonedMutexCount { get { return Interlocked.Read(ref _abandonedMutexCount); } }
         public static int PendingCount { get { lock (Sync) { return PendingLines.Count; } } }
+
+        /// <summary>Informational last observed failure kind (diagnostic only; FlushDiagnostics never depends on it).</summary>
         public static FlushDiagnosticsResult LastFailureKind
         {
             get { return (FlushDiagnosticsResult)Volatile.Read(ref _lastFailureKindValue); }
@@ -155,12 +184,16 @@ namespace SolidPilot.ApplicationHost.Diagnostics
 
         public static void Write(string eventName, string category, int? statusCode, string detail)
         {
+            string dir = ResolveLogDirectory();
+            if (dir == null) return; // fail-closed isolation no-op: no sequence allocated, never user directory
+
+            long seq = 0;
+            bool outcomePublished = false;
             try
             {
-                string dir = ResolveLogDirectory();
-                if (dir == null) return; // fail-closed isolation: never fall back to user log directory
+                seq = Interlocked.Increment(ref _seqCounter);
 
-                // Lightweight in-memory formatting with call-time UTC timestamp (no file I/O, no heavy serialization).
+                // Lightweight in-memory formatting with call-time UTC timestamp (no file I/O).
                 string safeDetail = Sanitize(detail);
                 string detailSuffix = safeDetail.Length > 0 ? "; " + safeDetail : string.Empty;
                 string line = string.Format(
@@ -181,18 +214,26 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                     lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
                     if (!lockTaken)
                     {
-                        RecordDrop();
+                        PublishOutcome(seq, OutcomeDropped);
+                        outcomePublished = true;
+                        Interlocked.Increment(ref _droppedCount);
+                        Volatile.Write(ref _lastFailureKindValue, (int)FlushDiagnosticsResult.EventsDropped);
                         return; // bounded enqueue time: drop rather than block PIL thread
                     }
 
                     EnsureWriterStartedLocked();
                     if (PendingLines.Count >= MaxQueueCapacity)
                     {
-                        RecordDrop(); // DropNewest overflow policy: predictable, non-blocking
-                        return;
+                        PublishOutcome(seq, OutcomeDropped);
+                        outcomePublished = true;
+                        Interlocked.Increment(ref _droppedCount);
+                        Volatile.Write(ref _lastFailureKindValue, (int)FlushDiagnosticsResult.EventsDropped);
+                        Monitor.PulseAll(Sync); // wake any Flush whose boundary covers this dropped seq
+                        return; // DropNewest overflow policy
                     }
 
-                    PendingLines.Enqueue(bytes);
+                    PendingLines.Enqueue(new PendingLine(bytes, seq));
+                    outcomePublished = true; // ownership of outcome publication now belongs to WriterLoop
                     Interlocked.Increment(ref _enqueuedCount);
                     Monitor.Pulse(Sync);
                 }
@@ -203,14 +244,25 @@ namespace SolidPilot.ApplicationHost.Diagnostics
             }
             catch
             {
-                // Diagnostic logging must never crash application operations.
+                // Never leave an issued sequence without an outcome; never crash application operations.
+                if (seq > 0 && !outcomePublished)
+                {
+                    try
+                    {
+                        PublishOutcome(seq, OutcomeDropped);
+                        Interlocked.Increment(ref _droppedCount);
+                    }
+                    catch { }
+                }
             }
         }
 
         /// <summary>
-        /// Waits (bounded by timeoutMilliseconds) until all events enqueued BEFORE this call finish their write attempt,
-        /// then reports the actual result. Returns Success ONLY if those events were not lost/failed and no unreported
-        /// write/mutex failures or drops occurred. Never writes files itself and never waits indefinitely.
+        /// Sequence-bounded barrier flush. Captures boundarySeq at entry and waits (up to timeoutMilliseconds) until all
+        /// sequences in [1..boundarySeq] have a published outcome. Returns Success ONLY if every outcome in that boundary
+        /// was Written (and completed within timeout with an available writer). Never consumes shared error state, so
+        /// concurrent and repeated Flush calls with overlapping boundaries are fully independent.
+        /// Performs NO file I/O itself.
         /// </summary>
         public static FlushDiagnosticsResult FlushDiagnostics(int timeoutMilliseconds = 2000)
         {
@@ -219,14 +271,31 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                 if (timeoutMilliseconds < 0) timeoutMilliseconds = 0;
                 Stopwatch sw = Stopwatch.StartNew();
 
-                long targetEnqueued;
-                lock (Sync)
-                {
-                    targetEnqueued = Interlocked.Read(ref _enqueuedCount);
-                }
+                long boundarySeq = Interlocked.Read(ref _seqCounter);
+                long nextSeq = 1;
+                bool hasFailure = false;
+                FlushDiagnosticsResult failureKind = FlushDiagnosticsResult.Success;
 
-                while (Interlocked.Read(ref _completedCount) < targetEnqueued)
+                while (true)
                 {
+                    while (nextSeq <= boundarySeq)
+                    {
+                        int outcome = TryReadOutcome(nextSeq);
+                        if (outcome == OutcomeNone) break;
+                        if (outcome != OutcomeWritten && !hasFailure)
+                        {
+                            hasFailure = true;
+                            failureKind = MapOutcomeToResult(outcome);
+                        }
+                        nextSeq++;
+                    }
+
+                    if (nextSeq > boundarySeq)
+                    {
+                        return hasFailure ? failureKind : FlushDiagnosticsResult.Success;
+                    }
+
+                    // Events within our boundary are still pending.
                     Thread wt = _writerThread;
                     if (!_writerStarted || wt == null || !wt.IsAlive)
                     {
@@ -236,48 +305,61 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                     long remainingMs = timeoutMilliseconds - (long)sw.ElapsedMilliseconds;
                     if (remainingMs <= 0)
                     {
-                        return Interlocked.Read(ref _completedCount) >= targetEnqueued
-                            ? EvaluateFailureWatermark()
-                            : FlushDiagnosticsResult.Timeout;
+                        // One immediate re-check without sleep before declaring Timeout.
+                        bool stillPending = false;
+                        for (long s = nextSeq; s <= boundarySeq; s++)
+                        {
+                            if (TryReadOutcome(s) == OutcomeNone) { stillPending = true; break; }
+                        }
+                        if (stillPending) return FlushDiagnosticsResult.Timeout;
+                        continue;
                     }
 
                     int waitMs = remainingMs > 50 ? 50 : (int)remainingMs;
                     lock (Sync)
                     {
-                        if (Interlocked.Read(ref _completedCount) < targetEnqueued)
-                        {
-                            Monitor.Wait(Sync, waitMs);
-                        }
+                        Monitor.Wait(Sync, waitMs);
                     }
                 }
-
-                return EvaluateFailureWatermark();
             }
             catch
             {
-                // Never propagate flush failures or claim success on unexpected error.
+                // Never propagate flush failures or claim success on unexpected internal error.
                 return FlushDiagnosticsResult.WriteError;
             }
         }
 
-        private static FlushDiagnosticsResult EvaluateFailureWatermark()
+        private static FlushDiagnosticsResult MapOutcomeToResult(int outcome)
         {
-            long currentEpoch = Interlocked.Read(ref _failureEpoch);
-            long reportedEpoch = Interlocked.Read(ref _reportedFailureEpoch);
-            if (currentEpoch != reportedEpoch)
+            switch (outcome)
             {
-                Interlocked.Exchange(ref _reportedFailureEpoch, currentEpoch);
-                return LastFailureKind;
+                case OutcomeWriteError: return FlushDiagnosticsResult.WriteError;
+                case OutcomeDirectoryUnavailable: return FlushDiagnosticsResult.DirectoryUnavailable;
+                case OutcomeMutexUnavailable: return FlushDiagnosticsResult.MutexUnavailable;
+                case OutcomeDropped: return FlushDiagnosticsResult.EventsDropped;
+                default: return FlushDiagnosticsResult.WriteError;
             }
-
-            return FlushDiagnosticsResult.Success;
         }
 
-        private static void RecordDrop()
+        // Publishes an outcome for seq. Tag is written LAST via volatile write so a reader that observes matching
+        // tag before AND after reading the outcome is guaranteed to see this outcome (seqlock pattern).
+        private static void PublishOutcome(long seq, int outcomeCode)
         {
-            Interlocked.Increment(ref _droppedCount);
-            Volatile.Write(ref _lastFailureKindValue, (int)FlushDiagnosticsResult.EventsDropped);
-            Interlocked.Increment(ref _failureEpoch);
+            int idx = (int)(seq % OutcomeRingCapacity);
+            Volatile.Write(ref RingSeqTag[idx], 0L);
+            RingOutcome[idx] = outcomeCode;
+            Volatile.Write(ref RingSeqTag[idx], seq);
+        }
+
+        private static int TryReadOutcome(long seq)
+        {
+            int idx = (int)(seq % OutcomeRingCapacity);
+            long tagBefore = Volatile.Read(ref RingSeqTag[idx]);
+            if (tagBefore != seq) return OutcomeNone;
+            int outcome = Volatile.Read(ref RingOutcome[idx]);
+            long tagAfter = Volatile.Read(ref RingSeqTag[idx]);
+            if (tagAfter != seq || outcome == OutcomeNone) return OutcomeNone;
+            return outcome;
         }
 
         private static void EnsureWriterStartedLocked()
@@ -297,7 +379,7 @@ namespace SolidPilot.ApplicationHost.Diagnostics
         {
             while (true)
             {
-                List<byte[]> batch;
+                List<PendingLine> batch;
                 lock (Sync)
                 {
                     while (PendingLines.Count == 0)
@@ -306,7 +388,7 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                     }
 
                     int take = PendingLines.Count < MaxBatchSize ? PendingLines.Count : MaxBatchSize;
-                    batch = new List<byte[]>(take);
+                    batch = new List<PendingLine>(take);
                     for (int i = 0; i < take; i++)
                     {
                         batch.Add(PendingLines.Dequeue());
@@ -323,11 +405,10 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                     outcome = BatchWriteOutcome.WriteError;
                 }
 
-                // F-02: counters updated strictly by ACTUAL outcome — Written is NEVER incremented on failure or in finally.
+                // F-02 counters strictly reflect actual outcome (Written never incremented on failure).
                 if (outcome == BatchWriteOutcome.Written)
                 {
                     Interlocked.Add(ref _writtenCount, batch.Count);
-                    Interlocked.Add(ref _completedCount, batch.Count);
                 }
                 else
                 {
@@ -345,38 +426,38 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                                 ? FlushDiagnosticsResult.DirectoryUnavailable
                                 : FlushDiagnosticsResult.WriteError));
                     }
-
-                    // Failed events are NOT written; completedCount marks finished attempt only so Flush never hangs.
-                    Interlocked.Add(ref _completedCount, batch.Count);
-                    Interlocked.Increment(ref _failureEpoch);
                 }
+                Interlocked.Add(ref _completedCount, batch.Count);
 
                 lock (Sync)
                 {
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        PublishOutcome(batch[i].Seq, (int)outcome);
+                    }
                     Monitor.PulseAll(Sync);
                 }
             }
         }
 
-        private static BatchWriteOutcome WriteBatchToFile(List<byte[]> batch)
+        private static BatchWriteOutcome WriteBatchToFile(List<PendingLine> batch)
         {
             string dir = ResolveLogDirectory();
-            if (dir == null) return BatchWriteOutcome.DirectoryUnavailable; // events NOT written -> failed, not written
+            if (dir == null) return BatchWriteOutcome.DirectoryUnavailable; // batch NOT written
 
             // F-03 fail-closed: never write to shared log without a valid mutex.
             if (_writeMutex == null) return BatchWriteOutcome.MutexUnavailable;
 
             string logPath = Path.Combine(dir, LogFileName);
 
-            // Concatenate batch into a single buffer (memory only; done before mutex acquisition).
             int totalBytes = 0;
-            foreach (byte[] b in batch) totalBytes += b.Length;
+            foreach (PendingLine p in batch) totalBytes += p.Bytes.Length;
             byte[] combined = new byte[totalBytes];
             int offset = 0;
-            foreach (byte[] b in batch)
+            foreach (PendingLine p in batch)
             {
-                Buffer.BlockCopy(b, 0, combined, offset, b.Length);
-                offset += b.Length;
+                Buffer.BlockCopy(p.Bytes, 0, combined, offset, p.Bytes.Length);
+                offset += p.Bytes.Length;
             }
 
             bool mutexHeld = false;
@@ -388,8 +469,7 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                 }
                 catch (AbandonedMutexException)
                 {
-                    // F-03: current writer thread now owns the mutex. Prior state may have been inconsistent;
-                    // file position and length are re-read from scratch below while we hold ownership.
+                    // Current writer thread now owns the mutex; file position and length are re-read below.
                     mutexHeld = true;
                     Interlocked.Increment(ref _abandonedMutexCount);
                 }
@@ -398,7 +478,7 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                     mutexHeld = false;
                 }
 
-                // F-03: mutex timeout or error -> NEVER open or write the file without ownership.
+                // Never open or write the file without confirmed mutex ownership.
                 if (!mutexHeld) return BatchWriteOutcome.MutexUnavailable;
 
                 try
@@ -424,7 +504,6 @@ namespace SolidPilot.ApplicationHost.Diagnostics
             }
             finally
             {
-                // Release ONLY on confirmed ownership (this writer thread).
                 if (mutexHeld)
                 {
                     try { _writeMutex.ReleaseMutex(); } catch { }

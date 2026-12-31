@@ -553,11 +553,29 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private const int EnqueueLockTimeoutMilliseconds = 5;
         private const int MutexWaitTimeoutMilliseconds = 1500;
 
+        private const int OutcomeRingCapacity = 32768;
+        private const int OutcomeNone = 0;
+        private const int OutcomeWritten = 1;
+        private const int OutcomeWriteError = 2;
+        private const int OutcomeMutexUnavailable = 3;
+        private const int OutcomeDropped = 4;
+
+        private sealed class PendingLine
+        {
+            public readonly byte[] Bytes;
+            public readonly long Seq;
+            public PendingLine(byte[] bytes, long seq) { Bytes = bytes; Seq = seq; }
+        }
+
         private static readonly object Sync = new object();
         private static readonly int CurrentProcessIdValue = System.Diagnostics.Process.GetCurrentProcess().Id;
-        private static readonly Queue<byte[]> PendingLines = new Queue<byte[]>();
+        private static readonly Queue<PendingLine> PendingLines = new Queue<PendingLine>();
         private static readonly System.Text.UTF8Encoding Utf8NoBom = new System.Text.UTF8Encoding(false);
         private static Mutex _writeMutex;
+
+        private static long _seqCounter;
+        private static readonly long[] RingSeqTag = new long[OutcomeRingCapacity];
+        private static readonly int[] RingOutcome = new int[OutcomeRingCapacity];
 
         private static long _enqueuedCount;
         private static long _completedCount;
@@ -565,8 +583,6 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private static long _writeFailedCount;
         private static long _mutexFailureCount;
         private static long _droppedCount;
-        private static long _failureEpoch;
-        private static long _reportedFailureEpoch;
         private static bool _writerStarted;
         private static Thread _writerThread;
 
@@ -737,26 +753,46 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
         private static void EnqueueLine(byte[] bytes)
         {
+            long seq = Interlocked.Increment(ref _seqCounter);
+            bool outcomePublished = false;
             bool lockTaken = false;
             try
             {
                 lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
                 if (!lockTaken)
                 {
-                    RecordDrop();
+                    PublishOutcome(seq, OutcomeDropped);
+                    outcomePublished = true;
+                    Interlocked.Increment(ref _droppedCount);
                     return; // bounded enqueue time: never block STA or pipe thread
                 }
 
                 EnsureWriterStartedLocked();
                 if (PendingLines.Count >= MaxQueueCapacity)
                 {
-                    RecordDrop(); // DropNewest overflow policy
+                    PublishOutcome(seq, OutcomeDropped);
+                    outcomePublished = true;
+                    Interlocked.Increment(ref _droppedCount); // DropNewest overflow policy
+                    Monitor.PulseAll(Sync);
                     return;
                 }
 
-                PendingLines.Enqueue(bytes);
+                PendingLines.Enqueue(new PendingLine(bytes, seq));
+                outcomePublished = true; // outcome publication is now owned by WriterLoop
                 Interlocked.Increment(ref _enqueuedCount);
                 Monitor.Pulse(Sync);
+            }
+            catch
+            {
+                if (!outcomePublished)
+                {
+                    try
+                    {
+                        PublishOutcome(seq, OutcomeDropped);
+                        Interlocked.Increment(ref _droppedCount);
+                    }
+                    catch { }
+                }
             }
             finally
             {
@@ -765,9 +801,10 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         }
 
         /// <summary>
-        /// Bounded drain barrier: waits up to timeoutMilliseconds for all lines enqueued before this call to finish
-        /// their write attempt. Performs NO file I/O on the caller thread. Returns true only when all target events
-        /// were processed without any write failure, mutex failure or drop since the previous FlushPending report.
+        /// P-8.6.2 bounded sequence-bounded drain barrier: snapshots boundarySeq at entry and waits (bounded by
+        /// timeoutMilliseconds) for all sequences in [1..boundarySeq] to publish an outcome. Performs NO file I/O on
+        /// the caller thread. Returns true ONLY if every outcome within this call's own boundary was Written.
+        /// Never consumes shared failure state — concurrent and repeated FlushPending calls are independent.
         /// </summary>
         internal static bool FlushPending(int timeoutMilliseconds = 1500)
         {
@@ -776,32 +813,40 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 if (timeoutMilliseconds < 0) timeoutMilliseconds = 0;
                 System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
 
-                long target;
-                lock (Sync) { target = Interlocked.Read(ref _enqueuedCount); }
+                long boundarySeq = Interlocked.Read(ref _seqCounter);
+                long nextSeq = 1;
+                bool hasFailure = false;
 
-                while (Interlocked.Read(ref _completedCount) < target)
+                while (true)
                 {
+                    while (nextSeq <= boundarySeq)
+                    {
+                        int outcome = TryReadOutcome(nextSeq);
+                        if (outcome == OutcomeNone) break;
+                        if (outcome != OutcomeWritten) hasFailure = true;
+                        nextSeq++;
+                    }
+
+                    if (nextSeq > boundarySeq) return !hasFailure;
+
                     Thread wt = _writerThread;
-                    if (!_writerStarted || wt == null || !wt.IsAlive) return false;
+                    if (!_writerStarted || wt == null || !wt.IsAlive) return false; // writer unavailable / stopped
 
                     long remainingMs = timeoutMilliseconds - (long)sw.ElapsedMilliseconds;
-                    if (remainingMs <= 0) return false;
+                    if (remainingMs <= 0)
+                    {
+                        bool stillPending = false;
+                        for (long s = nextSeq; s <= boundarySeq; s++)
+                        {
+                            if (TryReadOutcome(s) == OutcomeNone) { stillPending = true; break; }
+                        }
+                        if (stillPending) return false; // bounded timeout
+                        continue;
+                    }
 
                     int waitMs = remainingMs > 50 ? 50 : (int)remainingMs;
-                    lock (Sync)
-                    {
-                        if (Interlocked.Read(ref _completedCount) < target) Monitor.Wait(Sync, waitMs);
-                    }
+                    lock (Sync) { Monitor.Wait(Sync, waitMs); }
                 }
-
-                long currentEpoch = Interlocked.Read(ref _failureEpoch);
-                long reportedEpoch = Interlocked.Read(ref _reportedFailureEpoch);
-                if (currentEpoch != reportedEpoch)
-                {
-                    Interlocked.Exchange(ref _reportedFailureEpoch, currentEpoch);
-                    return false;
-                }
-                return true;
             }
             catch
             {
@@ -809,10 +854,23 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             }
         }
 
-        private static void RecordDrop()
+        private static void PublishOutcome(long seq, int outcomeCode)
         {
-            Interlocked.Increment(ref _droppedCount);
-            Interlocked.Increment(ref _failureEpoch);
+            int idx = (int)(seq % OutcomeRingCapacity);
+            Volatile.Write(ref RingSeqTag[idx], 0L);
+            RingOutcome[idx] = outcomeCode;
+            Volatile.Write(ref RingSeqTag[idx], seq);
+        }
+
+        private static int TryReadOutcome(long seq)
+        {
+            int idx = (int)(seq % OutcomeRingCapacity);
+            long tagBefore = Volatile.Read(ref RingSeqTag[idx]);
+            if (tagBefore != seq) return OutcomeNone;
+            int outcome = Volatile.Read(ref RingOutcome[idx]);
+            long tagAfter = Volatile.Read(ref RingSeqTag[idx]);
+            if (tagAfter != seq || outcome == OutcomeNone) return OutcomeNone;
+            return outcome;
         }
 
         private static void EnsureWriterStartedLocked()
@@ -832,12 +890,12 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         {
             while (true)
             {
-                List<byte[]> batch;
+                List<PendingLine> batch;
                 lock (Sync)
                 {
                     while (PendingLines.Count == 0) Monitor.Wait(Sync);
                     int take = PendingLines.Count < MaxBatchSize ? PendingLines.Count : MaxBatchSize;
-                    batch = new List<byte[]>(take);
+                    batch = new List<PendingLine>(take);
                     for (int i = 0; i < take; i++) batch.Add(PendingLines.Dequeue());
                 }
 
@@ -854,28 +912,34 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 {
                     if (outcome == 2) Interlocked.Add(ref _mutexFailureCount, batch.Count);
                     else Interlocked.Add(ref _writeFailedCount, batch.Count);
-                    Interlocked.Increment(ref _failureEpoch);
                 }
                 Interlocked.Add(ref _completedCount, batch.Count);
 
-                lock (Sync) { Monitor.PulseAll(Sync); }
+                int outcomeCode = outcome == 0
+                    ? OutcomeWritten
+                    : (outcome == 2 ? OutcomeMutexUnavailable : OutcomeWriteError);
+                lock (Sync)
+                {
+                    for (int i = 0; i < batch.Count; i++) PublishOutcome(batch[i].Seq, outcomeCode);
+                    Monitor.PulseAll(Sync);
+                }
             }
         }
 
-        private static int WriteBatchToFile(List<byte[]> batch)
+        private static int WriteBatchToFile(List<PendingLine> batch)
         {
             string dir = ResolveLogDirectory();
             if (dir == null) return 1; // directory unavailable: events NOT written
             if (_writeMutex == null) return 2; // fail-closed: never write without mutex
 
             int totalBytes = 0;
-            foreach (byte[] b in batch) totalBytes += b.Length;
+            foreach (PendingLine p in batch) totalBytes += p.Bytes.Length;
             byte[] combined = new byte[totalBytes];
             int offset = 0;
-            foreach (byte[] b in batch)
+            foreach (PendingLine p in batch)
             {
-                Buffer.BlockCopy(b, 0, combined, offset, b.Length);
-                offset += b.Length;
+                Buffer.BlockCopy(p.Bytes, 0, combined, offset, p.Bytes.Length);
+                offset += p.Bytes.Length;
             }
 
             bool mutexHeld = false;
