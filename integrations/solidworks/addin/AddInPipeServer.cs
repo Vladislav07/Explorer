@@ -553,18 +553,11 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private const int EnqueueLockTimeoutMilliseconds = 5;
         private const int MutexWaitTimeoutMilliseconds = 1500;
 
-        private const int OutcomeRingCapacity = 32768;
-        private const int OutcomeNone = 0;
-        private const int OutcomeWritten = 1;
-        private const int OutcomeWriteError = 2;
-        private const int OutcomeMutexUnavailable = 3;
-        private const int OutcomeDropped = 4;
-
         private sealed class PendingLine
         {
             public readonly byte[] Bytes;
-            public readonly long Seq;
-            public PendingLine(byte[] bytes, long seq) { Bytes = bytes; Seq = seq; }
+            public readonly long EnqSeq;
+            public PendingLine(byte[] bytes, long enqSeq) { Bytes = bytes; EnqSeq = enqSeq; }
         }
 
         private static readonly object Sync = new object();
@@ -573,9 +566,12 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private static readonly System.Text.UTF8Encoding Utf8NoBom = new System.Text.UTF8Encoding(false);
         private static Mutex _writeMutex;
 
-        private static long _seqCounter;
-        private static readonly long[] RingSeqTag = new long[OutcomeRingCapacity];
-        private static readonly int[] RingOutcome = new int[OutcomeRingCapacity];
+        private static long _lastEnqueuedSeq;
+        private static long _lastCompletedEnqSeq;
+        private static long _writeAttempts;
+        private static long _minDropAttemptSeq = long.MaxValue;
+        private static long _minWriteFailureEnqSeq = long.MaxValue;
+        private static long _minMutexFailureEnqSeq = long.MaxValue;
 
         private static long _enqueuedCount;
         private static long _completedCount;
@@ -753,46 +749,33 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
         private static void EnqueueLine(byte[] bytes)
         {
-            long seq = Interlocked.Increment(ref _seqCounter);
-            bool outcomePublished = false;
+            long attemptSeq = Interlocked.Increment(ref _writeAttempts);
             bool lockTaken = false;
             try
             {
                 lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
                 if (!lockTaken)
                 {
-                    PublishOutcome(seq, OutcomeDropped);
-                    outcomePublished = true;
-                    Interlocked.Increment(ref _droppedCount);
+                    RecordDrop(attemptSeq);
                     return; // bounded enqueue time: never block STA or pipe thread
                 }
 
                 EnsureWriterStartedLocked();
                 if (PendingLines.Count >= MaxQueueCapacity)
                 {
-                    PublishOutcome(seq, OutcomeDropped);
-                    outcomePublished = true;
-                    Interlocked.Increment(ref _droppedCount); // DropNewest overflow policy
+                    RecordDrop(attemptSeq); // DropNewest overflow policy
                     Monitor.PulseAll(Sync);
                     return;
                 }
 
-                PendingLines.Enqueue(new PendingLine(bytes, seq));
-                outcomePublished = true; // outcome publication is now owned by WriterLoop
+                long enqSeq = ++_lastEnqueuedSeq;
+                PendingLines.Enqueue(new PendingLine(bytes, enqSeq));
                 Interlocked.Increment(ref _enqueuedCount);
                 Monitor.Pulse(Sync);
             }
             catch
             {
-                if (!outcomePublished)
-                {
-                    try
-                    {
-                        PublishOutcome(seq, OutcomeDropped);
-                        Interlocked.Increment(ref _droppedCount);
-                    }
-                    catch { }
-                }
+                // Never propagate logging failures to handshake, STA, or pipe loops.
             }
             finally
             {
@@ -801,10 +784,10 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         }
 
         /// <summary>
-        /// P-8.6.2 bounded sequence-bounded drain barrier: snapshots boundarySeq at entry and waits (bounded by
-        /// timeoutMilliseconds) for all sequences in [1..boundarySeq] to publish an outcome. Performs NO file I/O on
-        /// the caller thread. Returns true ONLY if every outcome within this call's own boundary was Written.
-        /// Never consumes shared failure state — concurrent and repeated FlushPending calls are independent.
+        /// P-8.6.3 bounded sequence-bounded drain barrier (no fixed-size outcome ring). Snapshots (enqBoundary,
+        /// attemptBoundary) at entry, waits bounded by timeoutMilliseconds until all enqueued events up to enqBoundary
+        /// finished their write attempt, then checks minimum failure sequences against the boundary (sticky history).
+        /// Performs NO file I/O on the caller thread and NEVER consumes shared failure state.
         /// </summary>
         internal static bool FlushPending(int timeoutMilliseconds = 1500)
         {
@@ -813,40 +796,37 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 if (timeoutMilliseconds < 0) timeoutMilliseconds = 0;
                 System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
 
-                long boundarySeq = Interlocked.Read(ref _seqCounter);
-                long nextSeq = 1;
-                bool hasFailure = false;
-
-                while (true)
+                long enqBoundary;
+                long attemptBoundary;
+                lock (Sync)
                 {
-                    while (nextSeq <= boundarySeq)
-                    {
-                        int outcome = TryReadOutcome(nextSeq);
-                        if (outcome == OutcomeNone) break;
-                        if (outcome != OutcomeWritten) hasFailure = true;
-                        nextSeq++;
-                    }
+                    enqBoundary = _lastEnqueuedSeq;
+                    attemptBoundary = Interlocked.Read(ref _writeAttempts);
+                }
 
-                    if (nextSeq > boundarySeq) return !hasFailure;
-
+                while (Interlocked.Read(ref _lastCompletedEnqSeq) < enqBoundary)
+                {
                     Thread wt = _writerThread;
                     if (!_writerStarted || wt == null || !wt.IsAlive) return false; // writer unavailable / stopped
 
                     long remainingMs = timeoutMilliseconds - (long)sw.ElapsedMilliseconds;
                     if (remainingMs <= 0)
                     {
-                        bool stillPending = false;
-                        for (long s = nextSeq; s <= boundarySeq; s++)
-                        {
-                            if (TryReadOutcome(s) == OutcomeNone) { stillPending = true; break; }
-                        }
-                        if (stillPending) return false; // bounded timeout
-                        continue;
+                        if (Interlocked.Read(ref _lastCompletedEnqSeq) >= enqBoundary) break;
+                        return false; // bounded timeout
                     }
 
                     int waitMs = remainingMs > 50 ? 50 : (int)remainingMs;
-                    lock (Sync) { Monitor.Wait(Sync, waitMs); }
+                    lock (Sync)
+                    {
+                        if (Interlocked.Read(ref _lastCompletedEnqSeq) < enqBoundary) Monitor.Wait(Sync, waitMs);
+                    }
                 }
+
+                if (Interlocked.Read(ref _minWriteFailureEnqSeq) <= enqBoundary) return false;
+                if (Interlocked.Read(ref _minMutexFailureEnqSeq) <= enqBoundary) return false;
+                if (Interlocked.Read(ref _minDropAttemptSeq) <= attemptBoundary) return false;
+                return true;
             }
             catch
             {
@@ -854,23 +834,16 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             }
         }
 
-        private static void PublishOutcome(long seq, int outcomeCode)
+        private static void RecordDrop(long attemptSeq)
         {
-            int idx = (int)(seq % OutcomeRingCapacity);
-            Volatile.Write(ref RingSeqTag[idx], 0L);
-            RingOutcome[idx] = outcomeCode;
-            Volatile.Write(ref RingSeqTag[idx], seq);
-        }
-
-        private static int TryReadOutcome(long seq)
-        {
-            int idx = (int)(seq % OutcomeRingCapacity);
-            long tagBefore = Volatile.Read(ref RingSeqTag[idx]);
-            if (tagBefore != seq) return OutcomeNone;
-            int outcome = Volatile.Read(ref RingOutcome[idx]);
-            long tagAfter = Volatile.Read(ref RingSeqTag[idx]);
-            if (tagAfter != seq || outcome == OutcomeNone) return OutcomeNone;
-            return outcome;
+            Interlocked.Increment(ref _droppedCount);
+            long currentMin = Interlocked.Read(ref _minDropAttemptSeq);
+            while (attemptSeq < currentMin)
+            {
+                long observed = Interlocked.CompareExchange(ref _minDropAttemptSeq, attemptSeq, currentMin);
+                if (observed == currentMin) break;
+                currentMin = observed;
+            }
         }
 
         private static void EnsureWriterStartedLocked()
@@ -915,12 +888,13 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 }
                 Interlocked.Add(ref _completedCount, batch.Count);
 
-                int outcomeCode = outcome == 0
-                    ? OutcomeWritten
-                    : (outcome == 2 ? OutcomeMutexUnavailable : OutcomeWriteError);
                 lock (Sync)
                 {
-                    for (int i = 0; i < batch.Count; i++) PublishOutcome(batch[i].Seq, outcomeCode);
+                    long firstEnqSeq = batch[0].EnqSeq;
+                    if (outcome == 1) { if (firstEnqSeq < _minWriteFailureEnqSeq) _minWriteFailureEnqSeq = firstEnqSeq; }
+                    else if (outcome == 2) { if (firstEnqSeq < _minMutexFailureEnqSeq) _minMutexFailureEnqSeq = firstEnqSeq; }
+
+                    Volatile.Write(ref _lastCompletedEnqSeq, batch[batch.Count - 1].EnqSeq);
                     Monitor.PulseAll(Sync);
                 }
             }
