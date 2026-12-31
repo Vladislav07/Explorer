@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -533,6 +534,7 @@ namespace SolidPilot.Pil.Bridge
         private const int MaxBatchSize = 64;
         private const int EnqueueLockTimeoutMilliseconds = 5;
         private const int MutexWaitTimeoutMilliseconds = 1500;
+        private const int WriterIdleWaitMilliseconds = 100; // periodic wake for lock-free deferred attempt closures
 
         private enum AttemptOutcome
         {
@@ -553,6 +555,10 @@ namespace SolidPilot.Pil.Bridge
         private static readonly Queue<PendingLine> PendingLines = new Queue<PendingLine>();
         private static readonly SortedSet<long> OpenAttempts = new SortedSet<long>();
         private static long _lastRegisteredAttemptSeq;
+
+        // Lock-free deferred closures for registered attempts that timed out on Sync TryEnter (never block on Sync).
+        private static readonly ConcurrentQueue<KeyValuePair<long, AttemptOutcome>> PendingAttemptCloses =
+            new ConcurrentQueue<KeyValuePair<long, AttemptOutcome>>();
 
         private static long _minDropAttemptSeq = long.MaxValue;
         private static long _minWriteFailureAttemptSeq = long.MaxValue;
@@ -646,14 +652,29 @@ namespace SolidPilot.Pil.Bridge
             }
         }
 
-        // Single linearization point of attempt registration, under the same lock(Sync) used by FlushPending boundary.
+        // Single linearization point of attempt registration, guarded by lock(Sync) taken with bounded TryEnter (F-01 fix).
+        // If Sync cannot be acquired within EnqueueLockTimeoutMilliseconds, returns 0 (attempt NOT registered).
         private static long RegisterAttempt()
         {
-            lock (Sync)
+            bool lockTaken = false;
+            try
             {
+                lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
+                if (!lockTaken) return 0;
                 long attemptSeq = ++_lastRegisteredAttemptSeq;
                 OpenAttempts.Add(attemptSeq);
+                // Ensure background writer exists from attempt registration itself: a registered attempt that
+                // later times out on TryEnqueueRegistered and defers its outcome must still be drained by WriterLoop.
+                EnsureWriterStartedLocked();
                 return attemptSeq;
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(Sync);
             }
         }
 
@@ -721,16 +742,58 @@ namespace SolidPilot.Pil.Bridge
             }
         }
 
+        // F-02 fix: bounded TryEnter only — never unbounded lock(Sync). On lock timeout the attempt STAYS in OpenAttempts
+        // (Flush continues treating it as unresolved, never false Success) and its outcome is deferred via lock-free queue.
         private static void CloseDropAttemptWithLock(long attemptSeq)
         {
-            try { lock (Sync) { CompleteAttemptLocked(attemptSeq, AttemptOutcome.Dropped); Monitor.PulseAll(Sync); } }
-            catch { }
+            bool lockTaken = false;
+            try
+            {
+                lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
+                if (lockTaken)
+                {
+                    CompleteAttemptLocked(attemptSeq, AttemptOutcome.Dropped);
+                    Monitor.PulseAll(Sync);
+                }
+                else
+                {
+                    PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.Dropped));
+                }
+            }
+            catch
+            {
+                try { PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.Dropped)); } catch { }
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(Sync);
+            }
         }
 
         private static void CloseFailedAttemptSafe(long attemptSeq)
         {
-            try { lock (Sync) { CompleteAttemptLocked(attemptSeq, AttemptOutcome.WriteFailure); Monitor.PulseAll(Sync); } }
-            catch { }
+            bool lockTaken = false;
+            try
+            {
+                lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
+                if (lockTaken)
+                {
+                    CompleteAttemptLocked(attemptSeq, AttemptOutcome.WriteFailure);
+                    Monitor.PulseAll(Sync);
+                }
+                else
+                {
+                    PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.WriteFailure));
+                }
+            }
+            catch
+            {
+                try { PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.WriteFailure)); } catch { }
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(Sync);
+            }
         }
 
         // MUST be called under lock(Sync). Single point updating outcome minimums/counters and removing from OpenAttempts.
@@ -842,10 +905,33 @@ namespace SolidPilot.Pil.Bridge
         {
             while (true)
             {
-                List<PendingLine> batch;
+                if (!PendingAttemptCloses.IsEmpty)
+                {
+                    List<KeyValuePair<long, AttemptOutcome>> closes = null;
+                    KeyValuePair<long, AttemptOutcome> kv;
+                    while (PendingAttemptCloses.TryDequeue(out kv))
+                    {
+                        if (closes == null) closes = new List<KeyValuePair<long, AttemptOutcome>>();
+                        closes.Add(kv);
+                    }
+                    if (closes != null && closes.Count > 0)
+                    {
+                        lock (Sync)
+                        {
+                            for (int i = 0; i < closes.Count; i++) CompleteAttemptLocked(closes[i].Key, closes[i].Value);
+                            Monitor.PulseAll(Sync);
+                        }
+                    }
+                }
+
+                List<PendingLine> batch = null;
                 lock (Sync)
                 {
-                    while (PendingLines.Count == 0) Monitor.Wait(Sync);
+                    if (PendingLines.Count == 0)
+                    {
+                        Monitor.Wait(Sync, WriterIdleWaitMilliseconds);
+                        continue;
+                    }
                     int take = PendingLines.Count < MaxBatchSize ? PendingLines.Count : MaxBatchSize;
                     batch = new List<PendingLine>(take);
                     for (int i = 0; i < take; i++) batch.Add(PendingLines.Dequeue());

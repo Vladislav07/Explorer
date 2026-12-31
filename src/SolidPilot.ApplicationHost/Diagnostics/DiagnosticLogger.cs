@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -45,6 +46,7 @@ namespace SolidPilot.ApplicationHost.Diagnostics
         private const int MaxBatchSize = 256;
         private const int EnqueueLockTimeoutMilliseconds = 10;
         private const int MutexWaitTimeoutMilliseconds = 1500;
+        private const int WriterIdleWaitMilliseconds = 100; // periodic wake for lock-free deferred attempt closures
 
         private enum AttemptOutcome
         {
@@ -75,6 +77,11 @@ namespace SolidPilot.ApplicationHost.Diagnostics
         // updating the outcome minimum and counter for that attempt).
         private static readonly SortedSet<long> OpenAttempts = new SortedSet<long>();
         private static long _lastRegisteredAttemptSeq;
+
+        // Lock-free queue of (attemptSeq, outcome) for registered attempts whose closure could not take Sync
+        // within bounded TryEnter timeout. Writers never block on Sync for these; WriterLoop registers outcomes.
+        private static readonly ConcurrentQueue<KeyValuePair<long, AttemptOutcome>> PendingAttemptCloses =
+            new ConcurrentQueue<KeyValuePair<long, AttemptOutcome>>();
 
         // O(1) sticky minimums of attemptSeq per outcome category (long.MaxValue = never occurred).
         // Never reset, never consumed by Flush.
@@ -192,8 +199,10 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                 long attemptSeq = RegisterAttempt();
                 if (attemptSeq == 0)
                 {
-                    // Lock busy beyond bounded timeout -> attempt is NOT registered in logger accounting (no seq assigned).
+                    // Bounded registration lock timeout: attempt NOT registered (no seq, not in OpenAttempts),
+                    // so it never belongs to any Flush boundary. Loss accounted safely via atomic counter without Sync.
                     Interlocked.Increment(ref _droppedCount);
+                    Volatile.Write(ref _lastFailureKindValue, (int)FlushDiagnosticsResult.EventsDropped);
                     return;
                 }
 
@@ -208,14 +217,29 @@ namespace SolidPilot.ApplicationHost.Diagnostics
             }
         }
 
-        // Linearization point of registration: called under lock(Sync); assigns contiguous attemptSeq and adds to OpenAttempts.
+        // Linearization point of registration, guarded by lock(Sync) taken with bounded TryEnter (F-01 fix).
+        // If Sync cannot be acquired within EnqueueLockTimeoutMilliseconds, returns 0 (attempt NOT registered).
         private static long RegisterAttempt()
         {
-            lock (Sync)
+            bool lockTaken = false;
+            try
             {
+                lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
+                if (!lockTaken) return 0;
                 long attemptSeq = ++_lastRegisteredAttemptSeq;
                 OpenAttempts.Add(attemptSeq);
+                // Ensure background writer exists from attempt registration itself: a registered attempt that
+                // later times out on TryEnqueueRegistered and defers its outcome must still be drained by WriterLoop.
+                EnsureWriterStartedLocked();
                 return attemptSeq;
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(Sync);
             }
         }
 
@@ -288,30 +312,59 @@ namespace SolidPilot.ApplicationHost.Diagnostics
             }
         }
 
+        // F-02 fix: never falls back to an unbounded lock(Sync). Uses bounded TryEnter; if Sync is still unavailable,
+        // KEEPS the attempt open in OpenAttempts (so Flush still treats it as unresolved and never reports false Success)
+        // and defers outcome registration via lock-free PendingAttemptCloses (drained by background WriterLoop).
         private static void CloseDropAttemptWithLock(long attemptSeq)
         {
+            bool lockTaken = false;
             try
             {
-                lock (Sync)
+                lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
+                if (lockTaken)
                 {
                     CompleteAttemptLocked(attemptSeq, AttemptOutcome.Dropped);
                     Monitor.PulseAll(Sync);
                 }
+                else
+                {
+                    PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.Dropped));
+                }
             }
-            catch { }
+            catch
+            {
+                try { PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.Dropped)); } catch { }
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(Sync);
+            }
         }
 
         private static void CloseFailedAttemptSafe(long attemptSeq)
         {
+            bool lockTaken = false;
             try
             {
-                lock (Sync)
+                lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
+                if (lockTaken)
                 {
                     CompleteAttemptLocked(attemptSeq, AttemptOutcome.WriteError);
                     Monitor.PulseAll(Sync);
                 }
+                else
+                {
+                    PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.WriteError));
+                }
             }
-            catch { }
+            catch
+            {
+                try { PendingAttemptCloses.Enqueue(new KeyValuePair<long, AttemptOutcome>(attemptSeq, AttemptOutcome.WriteError)); } catch { }
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(Sync);
+            }
         }
 
         // SINGLE place that updates outcome counters/minimums and removes attempt from OpenAttempts.
@@ -454,12 +507,35 @@ namespace SolidPilot.ApplicationHost.Diagnostics
         {
             while (true)
             {
-                List<PendingLine> batch;
+                // 1) Drain lock-free deferred attempt closures (produced by writers that timed out on Sync TryEnter).
+                if (!PendingAttemptCloses.IsEmpty)
+                {
+                    List<KeyValuePair<long, AttemptOutcome>> closes = null;
+                    KeyValuePair<long, AttemptOutcome> kv;
+                    while (PendingAttemptCloses.TryDequeue(out kv))
+                    {
+                        if (closes == null) closes = new List<KeyValuePair<long, AttemptOutcome>>();
+                        closes.Add(kv);
+                    }
+
+                    if (closes != null && closes.Count > 0)
+                    {
+                        lock (Sync)
+                        {
+                            for (int i = 0; i < closes.Count; i++) CompleteAttemptLocked(closes[i].Key, closes[i].Value);
+                            Monitor.PulseAll(Sync);
+                        }
+                    }
+                }
+
+                List<PendingLine> batch = null;
                 lock (Sync)
                 {
-                    while (PendingLines.Count == 0)
+                    if (PendingLines.Count == 0)
                     {
-                        Monitor.Wait(Sync);
+                        // Bounded wait so deferred closures are checked even when Pulse was not possible.
+                        Monitor.Wait(Sync, WriterIdleWaitMilliseconds);
+                        continue;
                     }
 
                     int take = PendingLines.Count < MaxBatchSize ? PendingLines.Count : MaxBatchSize;
