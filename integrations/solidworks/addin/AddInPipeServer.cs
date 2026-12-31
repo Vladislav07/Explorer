@@ -553,25 +553,34 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private const int EnqueueLockTimeoutMilliseconds = 5;
         private const int MutexWaitTimeoutMilliseconds = 1500;
 
+        private enum AttemptOutcome
+        {
+            Written = 0,
+            Dropped = 1,
+            WriteFailure = 2,
+            MutexFailure = 3
+        }
+
         private sealed class PendingLine
         {
             public readonly byte[] Bytes;
-            public readonly long EnqSeq;
-            public PendingLine(byte[] bytes, long enqSeq) { Bytes = bytes; EnqSeq = enqSeq; }
+            public readonly long AttemptSeq;
+            public PendingLine(byte[] bytes, long attemptSeq) { Bytes = bytes; AttemptSeq = attemptSeq; }
         }
 
         private static readonly object Sync = new object();
         private static readonly int CurrentProcessIdValue = System.Diagnostics.Process.GetCurrentProcess().Id;
         private static readonly Queue<PendingLine> PendingLines = new Queue<PendingLine>();
-        private static readonly System.Text.UTF8Encoding Utf8NoBom = new System.Text.UTF8Encoding(false);
-        private static Mutex _writeMutex;
+        private static readonly SortedSet<long> OpenAttempts = new SortedSet<long>();
+        private static long _lastRegisteredAttemptSeq;
 
-        private static long _lastEnqueuedSeq;
-        private static long _lastCompletedEnqSeq;
-        private static long _writeAttempts;
         private static long _minDropAttemptSeq = long.MaxValue;
-        private static long _minWriteFailureEnqSeq = long.MaxValue;
-        private static long _minMutexFailureEnqSeq = long.MaxValue;
+        private static long _minWriteFailureAttemptSeq = long.MaxValue;
+        private static long _minMutexFailureAttemptSeq = long.MaxValue;
+
+        // Non-readonly private field for isolated test fault injection via reflection (production behavior unchanged).
+        private static System.Text.UTF8Encoding Utf8NoBom = new System.Text.UTF8Encoding(false);
+        private static Mutex _writeMutex;
 
         private static long _enqueuedCount;
         private static long _completedCount;
@@ -729,6 +738,37 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 string dir = ResolveLogDirectory();
                 if (dir == null) return; // isolation fail-closed: never fall back to user log directory
 
+                long attemptSeq = RegisterAttempt();
+                if (attemptSeq == 0)
+                {
+                    Interlocked.Increment(ref _droppedCount); // registration lock timeout -> not a registered attempt
+                    return;
+                }
+
+                RunRegisteredAttempt(attemptSeq, eventName, detail);
+            }
+            catch
+            {
+                // Never propagate logging failures to handshake, STA, or pipe loops.
+            }
+        }
+
+        // Single linearization point of attempt registration, under the same lock(Sync) used by FlushPending boundary.
+        private static long RegisterAttempt()
+        {
+            lock (Sync)
+            {
+                long attemptSeq = ++_lastRegisteredAttemptSeq;
+                OpenAttempts.Add(attemptSeq);
+                return attemptSeq;
+            }
+        }
+
+        private static void RunRegisteredAttempt(long attemptSeq, string eventName, string detail)
+        {
+            bool outcomeHandled = false;
+            try
+            {
                 string safeDetail = Sanitize(detail);
                 string line = string.Format(
                     "{0:O}\t{1}\tcat=PIL\tstatus=-\tcomponent=AddIn; pid={2}; {3}{4}",
@@ -739,43 +779,43 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                     Environment.NewLine);
 
                 byte[] bytes = Utf8NoBom.GetBytes(line);
-                EnqueueLine(bytes);
+                TryEnqueueRegistered(bytes, attemptSeq);
+                outcomeHandled = true; // enqueued (writer owns completion) or Drop closed synchronously
             }
             catch
             {
-                // Never propagate logging failures to handshake, STA, or pipe loops.
+                // Closed by finally below.
+            }
+            finally
+            {
+                if (!outcomeHandled) CloseFailedAttemptSafe(attemptSeq);
             }
         }
 
-        private static void EnqueueLine(byte[] bytes)
+        private static bool TryEnqueueRegistered(byte[] bytes, long attemptSeq)
         {
-            long attemptSeq = Interlocked.Increment(ref _writeAttempts);
             bool lockTaken = false;
             try
             {
                 lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
                 if (!lockTaken)
                 {
-                    RecordDrop(attemptSeq);
-                    return; // bounded enqueue time: never block STA or pipe thread
+                    CloseDropAttemptWithLock(attemptSeq);
+                    return false;
                 }
 
                 EnsureWriterStartedLocked();
                 if (PendingLines.Count >= MaxQueueCapacity)
                 {
-                    RecordDrop(attemptSeq); // DropNewest overflow policy
+                    CompleteAttemptLocked(attemptSeq, AttemptOutcome.Dropped);
                     Monitor.PulseAll(Sync);
-                    return;
+                    return false; // DropNewest overflow policy
                 }
 
-                long enqSeq = ++_lastEnqueuedSeq;
-                PendingLines.Enqueue(new PendingLine(bytes, enqSeq));
+                PendingLines.Enqueue(new PendingLine(bytes, attemptSeq));
                 Interlocked.Increment(ref _enqueuedCount);
                 Monitor.Pulse(Sync);
-            }
-            catch
-            {
-                // Never propagate logging failures to handshake, STA, or pipe loops.
+                return true;
             }
             finally
             {
@@ -783,11 +823,51 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             }
         }
 
+        private static void CloseDropAttemptWithLock(long attemptSeq)
+        {
+            try { lock (Sync) { CompleteAttemptLocked(attemptSeq, AttemptOutcome.Dropped); Monitor.PulseAll(Sync); } }
+            catch { }
+        }
+
+        private static void CloseFailedAttemptSafe(long attemptSeq)
+        {
+            try { lock (Sync) { CompleteAttemptLocked(attemptSeq, AttemptOutcome.WriteFailure); Monitor.PulseAll(Sync); } }
+            catch { }
+        }
+
+        // MUST be called under lock(Sync). Single point updating outcome minimums/counters and removing from OpenAttempts.
+        // Guarded by OpenAttempts.Remove: a second close attempt for the same attemptSeq never double-counts.
+        private static bool CompleteAttemptLocked(long attemptSeq, AttemptOutcome outcome)
+        {
+            if (!OpenAttempts.Remove(attemptSeq)) return false;
+
+            switch (outcome)
+            {
+                case AttemptOutcome.Written:
+                    Interlocked.Increment(ref _writtenCount);
+                    break;
+                case AttemptOutcome.Dropped:
+                    Interlocked.Increment(ref _droppedCount);
+                    if (attemptSeq < _minDropAttemptSeq) _minDropAttemptSeq = attemptSeq;
+                    break;
+                case AttemptOutcome.WriteFailure:
+                    Interlocked.Increment(ref _writeFailedCount);
+                    if (attemptSeq < _minWriteFailureAttemptSeq) _minWriteFailureAttemptSeq = attemptSeq;
+                    break;
+                case AttemptOutcome.MutexFailure:
+                    Interlocked.Increment(ref _mutexFailureCount);
+                    if (attemptSeq < _minMutexFailureAttemptSeq) _minMutexFailureAttemptSeq = attemptSeq;
+                    break;
+            }
+            Interlocked.Increment(ref _completedCount);
+            return true;
+        }
+
         /// <summary>
-        /// P-8.6.3 bounded sequence-bounded drain barrier (no fixed-size outcome ring). Snapshots (enqBoundary,
-        /// attemptBoundary) at entry, waits bounded by timeoutMilliseconds until all enqueued events up to enqBoundary
-        /// finished their write attempt, then checks minimum failure sequences against the boundary (sticky history).
-        /// Performs NO file I/O on the caller thread and NEVER consumes shared failure state.
+        /// P-8.6.4 bounded attempt-resolution barrier. Captures attemptBoundary under lock(Sync) (the same lock that
+        /// registers attempts). Returns true ONLY when NO registered attempt with attemptSeq &lt;= attemptBoundary remains
+        /// unresolved in OpenAttempts AND no failure/drop minimum falls within its sticky boundary. Bounded wait: returns
+        /// false on timeout or stopped writer. Performs NO file I/O on the caller thread and never consumes shared state.
         /// </summary>
         internal static bool FlushPending(int timeoutMilliseconds = 1500)
         {
@@ -796,37 +876,45 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 if (timeoutMilliseconds < 0) timeoutMilliseconds = 0;
                 System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
 
-                long enqBoundary;
                 long attemptBoundary;
-                lock (Sync)
-                {
-                    enqBoundary = _lastEnqueuedSeq;
-                    attemptBoundary = Interlocked.Read(ref _writeAttempts);
-                }
+                lock (Sync) { attemptBoundary = _lastRegisteredAttemptSeq; }
 
-                while (Interlocked.Read(ref _lastCompletedEnqSeq) < enqBoundary)
+                while (true)
                 {
+                    lock (Sync)
+                    {
+                        if (!HasUnresolvedAttemptInBoundaryLocked(attemptBoundary))
+                        {
+                            return !(_minWriteFailureAttemptSeq <= attemptBoundary
+                                || _minMutexFailureAttemptSeq <= attemptBoundary
+                                || _minDropAttemptSeq <= attemptBoundary);
+                        }
+                    }
+
                     Thread wt = _writerThread;
-                    if (!_writerStarted || wt == null || !wt.IsAlive) return false; // writer unavailable / stopped
+                    if (_writerStarted && (wt == null || !wt.IsAlive)) return false; // writer stopped/unavailable
 
                     long remainingMs = timeoutMilliseconds - (long)sw.ElapsedMilliseconds;
                     if (remainingMs <= 0)
                     {
-                        if (Interlocked.Read(ref _lastCompletedEnqSeq) >= enqBoundary) break;
-                        return false; // bounded timeout
+                        lock (Sync)
+                        {
+                            if (!HasUnresolvedAttemptInBoundaryLocked(attemptBoundary))
+                            {
+                                return !(_minWriteFailureAttemptSeq <= attemptBoundary
+                                    || _minMutexFailureAttemptSeq <= attemptBoundary
+                                    || _minDropAttemptSeq <= attemptBoundary);
+                            }
+                        }
+                        return false; // timeout with unresolved attempts -> NEVER true
                     }
 
                     int waitMs = remainingMs > 50 ? 50 : (int)remainingMs;
                     lock (Sync)
                     {
-                        if (Interlocked.Read(ref _lastCompletedEnqSeq) < enqBoundary) Monitor.Wait(Sync, waitMs);
+                        if (HasUnresolvedAttemptInBoundaryLocked(attemptBoundary)) Monitor.Wait(Sync, waitMs);
                     }
                 }
-
-                if (Interlocked.Read(ref _minWriteFailureEnqSeq) <= enqBoundary) return false;
-                if (Interlocked.Read(ref _minMutexFailureEnqSeq) <= enqBoundary) return false;
-                if (Interlocked.Read(ref _minDropAttemptSeq) <= attemptBoundary) return false;
-                return true;
             }
             catch
             {
@@ -834,16 +922,9 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             }
         }
 
-        private static void RecordDrop(long attemptSeq)
+        private static bool HasUnresolvedAttemptInBoundaryLocked(long attemptBoundary)
         {
-            Interlocked.Increment(ref _droppedCount);
-            long currentMin = Interlocked.Read(ref _minDropAttemptSeq);
-            while (attemptSeq < currentMin)
-            {
-                long observed = Interlocked.CompareExchange(ref _minDropAttemptSeq, attemptSeq, currentMin);
-                if (observed == currentMin) break;
-                currentMin = observed;
-            }
+            return OpenAttempts.Count > 0 && OpenAttempts.Min <= attemptBoundary;
         }
 
         private static void EnsureWriterStartedLocked()
@@ -872,34 +953,21 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                     for (int i = 0; i < take; i++) batch.Add(PendingLines.Dequeue());
                 }
 
-                // 0 = written, 1 = write/directory error, 2 = mutex unavailable (never written without ownership)
-                int outcome = 1;
-                try { outcome = WriteBatchToFile(batch); }
-                catch { outcome = 1; }
-
-                if (outcome == 0)
-                {
-                    Interlocked.Add(ref _writtenCount, batch.Count);
-                }
-                else
-                {
-                    if (outcome == 2) Interlocked.Add(ref _mutexFailureCount, batch.Count);
-                    else Interlocked.Add(ref _writeFailedCount, batch.Count);
-                }
-                Interlocked.Add(ref _completedCount, batch.Count);
+                int raw = 1;
+                try { raw = WriteBatchToFile(batch); } catch { raw = 1; }
+                AttemptOutcome outcome = raw == 0
+                    ? AttemptOutcome.Written
+                    : (raw == 2 ? AttemptOutcome.MutexFailure : AttemptOutcome.WriteFailure);
 
                 lock (Sync)
                 {
-                    long firstEnqSeq = batch[0].EnqSeq;
-                    if (outcome == 1) { if (firstEnqSeq < _minWriteFailureEnqSeq) _minWriteFailureEnqSeq = firstEnqSeq; }
-                    else if (outcome == 2) { if (firstEnqSeq < _minMutexFailureEnqSeq) _minMutexFailureEnqSeq = firstEnqSeq; }
-
-                    Volatile.Write(ref _lastCompletedEnqSeq, batch[batch.Count - 1].EnqSeq);
+                    for (int i = 0; i < batch.Count; i++) CompleteAttemptLocked(batch[i].AttemptSeq, outcome);
                     Monitor.PulseAll(Sync);
                 }
             }
         }
 
+        // 0 = written, 1 = write/directory error, 2 = mutex unavailable (never written without ownership)
         private static int WriteBatchToFile(List<PendingLine> batch)
         {
             string dir = ResolveLogDirectory();
