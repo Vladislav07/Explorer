@@ -492,6 +492,10 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             {
                 try { t.Wait(waitTimeout); } catch { }
             }
+
+            // P-8.6.1 (F-01): bounded drain of queued AddIn diagnostics on graceful server stop; no file I/O on this thread,
+            // never blocks beyond the fixed timeout. Background writer stays available if AddIn is re-activated in-process.
+            try { AddInDiagnostics.FlushPending(1500); } catch { }
         }
 
         public void Dispose()
@@ -533,6 +537,8 @@ namespace SolidPilot.Pil.SolidWorksAddIn
     /// <summary>
     /// AddIn-local file diagnostics into addin-diagnostics.log (inside SLDWORKS.exe process, PID reported in pid= column).
     /// Uses the exact same SOLIDPILOT_DIAGNOSTICS_DIR / SOLIDPILOT_TEST_ISOLATION directory rules as Host and Bridge.
+    /// P-8.6.1 (F-01): bounded async queue (DropNewest overflow, bounded enqueue lock wait) + background writer thread.
+    /// Handshake, pipe reader and STA callers never execute file I/O. Lost/dropped and failed events are counted.
     /// Uses only existing Session flags/IDs and safe codes; never logs secrets, proofs, nonces or Payloads; never throws.
     /// </summary>
     internal static class AddInDiagnostics
@@ -541,10 +547,37 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         private const string TestIsolationEnvironmentVariable = "SOLIDPILOT_TEST_ISOLATION";
         private const string LogFileName = "addin-diagnostics.log";
         private const long MaxLogBytes = 2 * 1024 * 1024;
+
+        private const int MaxQueueCapacity = 2048;
+        private const int MaxBatchSize = 64;
+        private const int EnqueueLockTimeoutMilliseconds = 5;
+        private const int MutexWaitTimeoutMilliseconds = 1500;
+
         private static readonly object Sync = new object();
         private static readonly int CurrentProcessIdValue = System.Diagnostics.Process.GetCurrentProcess().Id;
-        private static FileStream _openStream;
-        private static string _openStreamPath;
+        private static readonly Queue<byte[]> PendingLines = new Queue<byte[]>();
+        private static readonly System.Text.UTF8Encoding Utf8NoBom = new System.Text.UTF8Encoding(false);
+        private static Mutex _writeMutex;
+
+        private static long _enqueuedCount;
+        private static long _completedCount;
+        private static long _writtenCount;
+        private static long _writeFailedCount;
+        private static long _mutexFailureCount;
+        private static long _droppedCount;
+        private static long _failureEpoch;
+        private static long _reportedFailureEpoch;
+        private static bool _writerStarted;
+        private static Thread _writerThread;
+
+        static AddInDiagnostics()
+        {
+            try { _writeMutex = new Mutex(false, @"Local\SolidPilot.AddInDiagnostics.Write.v1"); }
+            catch { _writeMutex = null; }
+
+            try { AppDomain.CurrentDomain.ProcessExit += delegate { FlushPending(1500); }; }
+            catch { }
+        }
 
         public static string ResolveLogDirectory()
         {
@@ -573,6 +606,22 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 "SolidPilot",
                 "logs");
         }
+
+        internal static string CurrentLogPath
+        {
+            get
+            {
+                string dir = ResolveLogDirectory();
+                return dir == null ? null : Path.Combine(dir, LogFileName);
+            }
+        }
+
+        internal static long EnqueuedCount { get { return Interlocked.Read(ref _enqueuedCount); } }
+        internal static long WrittenCount { get { return Interlocked.Read(ref _writtenCount); } }
+        internal static long WriteFailedCount { get { return Interlocked.Read(ref _writeFailedCount); } }
+        internal static long MutexFailureCount { get { return Interlocked.Read(ref _mutexFailureCount); } }
+        internal static long DroppedCount { get { return Interlocked.Read(ref _droppedCount); } }
+        internal static int PendingCount { get { lock (Sync) { return PendingLines.Count; } } }
 
         public static void WriteConnectionEvent(
             string eventName,
@@ -665,44 +714,20 @@ namespace SolidPilot.Pil.SolidWorksAddIn
         {
             try
             {
-                lock (Sync)
-                {
-                    string dir = ResolveLogDirectory();
-                    if (dir == null) return; // isolation fail-closed: never fall back to user log directory
+                string dir = ResolveLogDirectory();
+                if (dir == null) return; // isolation fail-closed: never fall back to user log directory
 
-                    string logPath = Path.Combine(dir, LogFileName);
-                    string safeDetail = Sanitize(detail);
-                    string line = string.Format(
-                        "{0:O}\t{1}\tcat=PIL\tstatus=-\tcomponent=AddIn; pid={2}; {3}{4}",
-                        DateTime.UtcNow,
-                        Sanitize(eventName),
-                        CurrentProcessIdValue,
-                        safeDetail,
-                        Environment.NewLine);
+                string safeDetail = Sanitize(detail);
+                string line = string.Format(
+                    "{0:O}\t{1}\tcat=PIL\tstatus=-\tcomponent=AddIn; pid={2}; {3}{4}",
+                    DateTime.UtcNow,
+                    Sanitize(eventName),
+                    CurrentProcessIdValue,
+                    safeDetail,
+                    Environment.NewLine);
 
-                    byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(line);
-                    try
-                    {
-                        if (_openStream == null || !string.Equals(_openStreamPath, logPath, StringComparison.OrdinalIgnoreCase))
-                        {
-                            CloseStreamSafe();
-                            Directory.CreateDirectory(dir);
-                            _openStream = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                            _openStreamPath = logPath;
-                        }
-                        if (_openStream.Length > MaxLogBytes)
-                        {
-                            _openStream.SetLength(0);
-                            _openStream.Seek(0, SeekOrigin.Begin);
-                        }
-                        _openStream.Write(bytes, 0, bytes.Length);
-                        _openStream.Flush();
-                    }
-                    catch
-                    {
-                        CloseStreamSafe();
-                    }
-                }
+                byte[] bytes = Utf8NoBom.GetBytes(line);
+                EnqueueLine(bytes);
             }
             catch
             {
@@ -710,11 +735,184 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             }
         }
 
-        private static void CloseStreamSafe()
+        private static void EnqueueLine(byte[] bytes)
         {
-            try { if (_openStream != null) _openStream.Dispose(); } catch { }
-            _openStream = null;
-            _openStreamPath = null;
+            bool lockTaken = false;
+            try
+            {
+                lockTaken = Monitor.TryEnter(Sync, EnqueueLockTimeoutMilliseconds);
+                if (!lockTaken)
+                {
+                    RecordDrop();
+                    return; // bounded enqueue time: never block STA or pipe thread
+                }
+
+                EnsureWriterStartedLocked();
+                if (PendingLines.Count >= MaxQueueCapacity)
+                {
+                    RecordDrop(); // DropNewest overflow policy
+                    return;
+                }
+
+                PendingLines.Enqueue(bytes);
+                Interlocked.Increment(ref _enqueuedCount);
+                Monitor.Pulse(Sync);
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(Sync);
+            }
+        }
+
+        /// <summary>
+        /// Bounded drain barrier: waits up to timeoutMilliseconds for all lines enqueued before this call to finish
+        /// their write attempt. Performs NO file I/O on the caller thread. Returns true only when all target events
+        /// were processed without any write failure, mutex failure or drop since the previous FlushPending report.
+        /// </summary>
+        internal static bool FlushPending(int timeoutMilliseconds = 1500)
+        {
+            try
+            {
+                if (timeoutMilliseconds < 0) timeoutMilliseconds = 0;
+                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+
+                long target;
+                lock (Sync) { target = Interlocked.Read(ref _enqueuedCount); }
+
+                while (Interlocked.Read(ref _completedCount) < target)
+                {
+                    Thread wt = _writerThread;
+                    if (!_writerStarted || wt == null || !wt.IsAlive) return false;
+
+                    long remainingMs = timeoutMilliseconds - (long)sw.ElapsedMilliseconds;
+                    if (remainingMs <= 0) return false;
+
+                    int waitMs = remainingMs > 50 ? 50 : (int)remainingMs;
+                    lock (Sync)
+                    {
+                        if (Interlocked.Read(ref _completedCount) < target) Monitor.Wait(Sync, waitMs);
+                    }
+                }
+
+                long currentEpoch = Interlocked.Read(ref _failureEpoch);
+                long reportedEpoch = Interlocked.Read(ref _reportedFailureEpoch);
+                if (currentEpoch != reportedEpoch)
+                {
+                    Interlocked.Exchange(ref _reportedFailureEpoch, currentEpoch);
+                    return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RecordDrop()
+        {
+            Interlocked.Increment(ref _droppedCount);
+            Interlocked.Increment(ref _failureEpoch);
+        }
+
+        private static void EnsureWriterStartedLocked()
+        {
+            if (_writerStarted) return;
+            _writerStarted = true;
+            var t = new Thread(WriterLoop)
+            {
+                IsBackground = true,
+                Name = "SolidPilot.AddInDiagnostics.Writer"
+            };
+            _writerThread = t;
+            t.Start();
+        }
+
+        private static void WriterLoop()
+        {
+            while (true)
+            {
+                List<byte[]> batch;
+                lock (Sync)
+                {
+                    while (PendingLines.Count == 0) Monitor.Wait(Sync);
+                    int take = PendingLines.Count < MaxBatchSize ? PendingLines.Count : MaxBatchSize;
+                    batch = new List<byte[]>(take);
+                    for (int i = 0; i < take; i++) batch.Add(PendingLines.Dequeue());
+                }
+
+                // 0 = written, 1 = write/directory error, 2 = mutex unavailable (never written without ownership)
+                int outcome = 1;
+                try { outcome = WriteBatchToFile(batch); }
+                catch { outcome = 1; }
+
+                if (outcome == 0)
+                {
+                    Interlocked.Add(ref _writtenCount, batch.Count);
+                }
+                else
+                {
+                    if (outcome == 2) Interlocked.Add(ref _mutexFailureCount, batch.Count);
+                    else Interlocked.Add(ref _writeFailedCount, batch.Count);
+                    Interlocked.Increment(ref _failureEpoch);
+                }
+                Interlocked.Add(ref _completedCount, batch.Count);
+
+                lock (Sync) { Monitor.PulseAll(Sync); }
+            }
+        }
+
+        private static int WriteBatchToFile(List<byte[]> batch)
+        {
+            string dir = ResolveLogDirectory();
+            if (dir == null) return 1; // directory unavailable: events NOT written
+            if (_writeMutex == null) return 2; // fail-closed: never write without mutex
+
+            int totalBytes = 0;
+            foreach (byte[] b in batch) totalBytes += b.Length;
+            byte[] combined = new byte[totalBytes];
+            int offset = 0;
+            foreach (byte[] b in batch)
+            {
+                Buffer.BlockCopy(b, 0, combined, offset, b.Length);
+                offset += b.Length;
+            }
+
+            bool mutexHeld = false;
+            try
+            {
+                try { mutexHeld = _writeMutex.WaitOne(MutexWaitTimeoutMilliseconds); }
+                catch (AbandonedMutexException) { mutexHeld = true; }
+                catch { mutexHeld = false; }
+
+                if (!mutexHeld) return 2; // mutex timeout/error: never touch file
+
+                try
+                {
+                    string logPath = Path.Combine(dir, LogFileName);
+                    Directory.CreateDirectory(dir);
+                    using (var fs = new FileStream(logPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        fs.Seek(0, SeekOrigin.End);
+                        if (fs.Length > MaxLogBytes)
+                        {
+                            fs.SetLength(0);
+                            fs.Seek(0, SeekOrigin.Begin);
+                        }
+                        fs.Write(combined, 0, combined.Length);
+                        fs.Flush();
+                    }
+                    return 0;
+                }
+                catch
+                {
+                    return 1;
+                }
+            }
+            finally
+            {
+                if (mutexHeld) { try { _writeMutex.ReleaseMutex(); } catch { } }
+            }
         }
 
         private static string Sanitize(string value)
