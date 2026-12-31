@@ -28,6 +28,13 @@ namespace SolidPilot.Pil.SolidWorksAddIn
             public SemaphoreSlim WriteGate { get; } = new SemaphoreSlim(1, 1);
             public long Generation { get; internal set; }
             public int ClientPid { get; internal set; }
+
+            // Per-connection diagnostic milestones (fresh ConnectionContext per accepted T2 client; never used for auth logic).
+            internal bool AuthReached;
+            internal bool ReadyReached;
+            internal string HostSessionIdAtReady;
+            internal string BridgeInstanceId;
+
             private int _closed;
             public bool IsClosed => Volatile.Read(ref _closed) == 1;
 
@@ -125,7 +132,7 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
                     string endReason = await HandleOneConnectionAsync(conn).ConfigureAwait(false);
                     // HandleOneConnectionAsync closes conn in its own finally and transitions session to Suspended (unless Stopping).
-                    string _ = endReason;
+                    AddInDiagnostics.WriteConnectionFinished(_owner.Session, conn, endReason);
                 }
                 catch (OperationCanceledException) when (Volatile.Read(ref _stopping) != 0 || _stopCts.IsCancellationRequested)
                 {
@@ -185,12 +192,14 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
                 string bridgeId = greeting.BridgeInstanceId;
                 conn.Generation = _owner.Session.BeginPhysicalConnection(bridgeId);
+                conn.BridgeInstanceId = bridgeId;
 
                 // 2) AddIn E2E PilHello back over T2 (Bridge relays bytes unchanged to Host on T1).
                 PilHelloPayload hello = _owner.Session.BuildClientHello();
                 string ctxId = _owner.Session.HandshakeContextId;
                 await WriteOpenEnvelopeAsync(conn, PilMessageCodec.Create(PilMessageTypes.PilHello, ctxId, hello)).ConfigureAwait(false);
                 _owner.Session.NoteHelloSentOnWire();
+                AddInDiagnostics.WriteConnectionEvent("addin_handshake_started", _owner.Session, conn.ClientPid, "PilHelloSent", null, null, null);
 
                 // 3) Receive PilChallenge and apply strict F-MIN-01 ServerProof gate BEFORE ClientProof/keys.
                 byte[] challengeRaw = await ReadFrameWithTimeoutAsync(conn.Stream, _preAuthTimeout, _stopCts.Token).ConfigureAwait(false);
@@ -207,8 +216,10 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                 if (!_owner.Session.VerifyServerProofOrReject(challenge, out failCode))
                 {
                     // F-MIN-01: immediate refusal — writes NOTHING back (no PilAuthResponse, no ClientProof, no keys) and closes T2 pipe.
+                    AddInDiagnostics.WriteConnectionEvent("addin_server_proof_rejected", _owner.Session, conn.ClientPid, "ServerProofRejected", failCode, null, null);
                     return "ServerProofRejected";
                 }
+                AddInDiagnostics.WriteConnectionEvent("addin_server_proof_verified", _owner.Session, conn.ClientPid, "ServerProofVerified", null, null, null);
 
                 // 4) Only after ServerProof verified: compute ClientProof and send PilAuthResponse.
                 string clientProof = _owner.Session.ComputeVerifiedClientProof(challenge.ServerNonce);
@@ -231,7 +242,12 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
                 PilAuthResultPayload authResult = PilMessageCodec.GetPayload<PilAuthResultPayload>(authEnv);
                 if (!_owner.Session.CompleteHandshakeAuthResult(authResult, challenge.ServerNonce))
+                {
+                    AddInDiagnostics.WriteConnectionEvent("addin_authentication_failed", _owner.Session, conn.ClientPid, "AuthResultRejected", _owner.Session.LastHandshakeErrorCode, null, null);
                     return "AuthResultRejected";
+                }
+                conn.AuthReached = true;
+                AddInDiagnostics.WriteConnectionEvent("addin_authenticated", _owner.Session, conn.ClientPid, "IsAuthenticated", null, null, "isAuthenticated=" + (_owner.Session.IsAuthenticated ? "true" : "false"));
 
                 // 6) Protected AdapterRegistration -> Bridge -> Host.
                 byte[] regBytes = _owner.Session.CreateProtectedDtoBytes(
@@ -257,15 +273,35 @@ namespace SolidPilot.Pil.SolidWorksAddIn
                     return "RegistrationResultRejectedOrWrongType";
 
                 AdapterRegistrationResultPayload regRes = PilMessageCodec.GetPayload<AdapterRegistrationResultPayload>(regResEnv);
+                AddInDiagnostics.WriteConnectionEvent(
+                    "addin_registration_result_received",
+                    _owner.Session,
+                    conn.ClientPid,
+                    regRes.Accepted ? "RegistrationAccepted" : "RegistrationDenied",
+                    regRes.ErrorCode,
+                    regRes.HostSessionId,
+                    "accepted=" + (regRes.Accepted ? "true" : "false"));
                 if (!regRes.Accepted || !_owner.Session.CanAttemptSourceStateSync(regRes.HostSessionId, regRes.AdapterInstanceId))
                     return "RegistrationNotAcceptedByAddIn";
 
                 // Mandatory explicit Source state sync on STA before entering Ready (D.2 step 6/8).
                 bool syncOk = await _owner.RunSourceStateSyncOnStaAsync(_stopCts.Token).ConfigureAwait(false);
+                AddInDiagnostics.WriteConnectionEvent("addin_source_state_sync", _owner.Session, conn.ClientPid, syncOk ? "SourceStateSyncPassed" : "SourceStateSyncFailed", null, regRes.HostSessionId, "syncOk=" + (syncOk ? "true" : "false"));
                 if (!syncOk) return "SourceStateSyncFailed";
 
                 if (!_owner.Session.CompleteRegistrationToReady(regRes.HostSessionId, conn.Generation))
                     return "SessionChangedDuringSourceSync";
+
+                conn.ReadyReached = true;
+                conn.HostSessionIdAtReady = regRes.HostSessionId;
+                AddInDiagnostics.WriteConnectionEvent(
+                    "addin_ready_entered",
+                    _owner.Session,
+                    conn.ClientPid,
+                    "ReadyEntered",
+                    null,
+                    regRes.HostSessionId,
+                    "state=" + (_owner.Session.State ?? "-") + "; isAuthenticated=" + (_owner.Session.IsAuthenticated ? "true" : "false"));
 
                 // 8) Protected session working loop on the pipe read thread.
                 lossReason = await RunProtectedLoopAsync(conn).ConfigureAwait(false);
@@ -492,5 +528,200 @@ namespace SolidPilot.Pil.SolidWorksAddIn
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle Pipe, out uint ClientProcessId);
+    }
+
+    /// <summary>
+    /// AddIn-local file diagnostics into addin-diagnostics.log (inside SLDWORKS.exe process, PID reported in pid= column).
+    /// Uses the exact same SOLIDPILOT_DIAGNOSTICS_DIR / SOLIDPILOT_TEST_ISOLATION directory rules as Host and Bridge.
+    /// Uses only existing Session flags/IDs and safe codes; never logs secrets, proofs, nonces or Payloads; never throws.
+    /// </summary>
+    internal static class AddInDiagnostics
+    {
+        private const string DiagnosticsDirEnvironmentVariable = "SOLIDPILOT_DIAGNOSTICS_DIR";
+        private const string TestIsolationEnvironmentVariable = "SOLIDPILOT_TEST_ISOLATION";
+        private const string LogFileName = "addin-diagnostics.log";
+        private const long MaxLogBytes = 2 * 1024 * 1024;
+        private static readonly object Sync = new object();
+        private static readonly int CurrentProcessIdValue = System.Diagnostics.Process.GetCurrentProcess().Id;
+        private static FileStream _openStream;
+        private static string _openStreamPath;
+
+        public static string ResolveLogDirectory()
+        {
+            string overrideDir = Environment.GetEnvironmentVariable(DiagnosticsDirEnvironmentVariable);
+            if (overrideDir != null)
+            {
+                if (string.IsNullOrWhiteSpace(overrideDir)) return null;
+                try
+                {
+                    string full = Path.GetFullPath(overrideDir.Trim());
+                    return Path.IsPathRooted(full) ? full : null;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            if (string.Equals(Environment.GetEnvironmentVariable(TestIsolationEnvironmentVariable), "1", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SolidPilot",
+                "logs");
+        }
+
+        public static void WriteConnectionEvent(
+            string eventName,
+            AddInSessionState session,
+            int bridgePid,
+            string reason,
+            string code,
+            string sessionIdOverride,
+            string extraDetail)
+        {
+            try
+            {
+                string adapterId = session != null ? session.AdapterId : null;
+                string instanceId = session != null ? session.AdapterInstanceId : null;
+                string bridgeId = session != null ? session.BridgeInstanceId : null;
+                string sessionId = string.IsNullOrWhiteSpace(sessionIdOverride)
+                    ? (session != null ? session.CurrentHostSessionId : null)
+                    : sessionIdOverride;
+                WriteRaw(eventName, BuildDetail(reason, code, adapterId, instanceId, bridgeId, sessionId, bridgePid, extraDetail));
+            }
+            catch
+            {
+                // Diagnostics never affect AddIn handshake or session behavior.
+            }
+        }
+
+        public static void WriteConnectionFinished(AddInSessionState session, AddInPipeServer.ConnectionContext conn, string endReason)
+        {
+            try
+            {
+                if (conn == null) return;
+                string stateNow = session != null ? session.State : null;
+                string adapterId = session != null ? session.AdapterId : null;
+                string instanceId = session != null ? session.AdapterInstanceId : null;
+                string bridgeId = !string.IsNullOrWhiteSpace(conn.BridgeInstanceId)
+                    ? conn.BridgeInstanceId
+                    : (session != null ? session.BridgeInstanceId : null);
+                string sessionId = conn.HostSessionIdAtReady;
+
+                // 1) Fact and cause of connection loss for this specific T2 connection (uses fresh endReason, not sticky LastLossReason).
+                WriteRaw("addin_connection_ended", BuildDetail(endReason, null, adapterId, instanceId, bridgeId, sessionId, conn.ClientPid, null));
+
+                // 2) ReadyLost is emitted ONLY if THIS connection actually entered Ready and is no longer in Ready.
+                if (conn.ReadyReached && !string.Equals(stateNow, "Ready", StringComparison.Ordinal))
+                {
+                    WriteRaw("addin_ready_lost", BuildDetail(endReason, null, adapterId, instanceId, bridgeId, sessionId, conn.ClientPid, null));
+                }
+
+                // 3) Fact of Suspended state after connection closure, with this connection's disconnect cause.
+                if (string.Equals(stateNow, "Suspended", StringComparison.Ordinal))
+                {
+                    WriteRaw("addin_suspended", BuildDetail(endReason, null, adapterId, instanceId, bridgeId, sessionId, conn.ClientPid, "state=Suspended"));
+                }
+            }
+            catch
+            {
+                // Diagnostics never affect AddIn connection loop or Suspended transitions.
+            }
+        }
+
+        private static string BuildDetail(
+            string reason,
+            string code,
+            string adapterId,
+            string instanceId,
+            string bridgeId,
+            string sessionId,
+            int bridgePid,
+            string extraDetail)
+        {
+            string detail = string.Format(
+                "reason={0}; code={1}; adapterId={2}; instanceId={3}; bridgeId={4}; sessionId={5}; bridgePid={6}",
+                Safe(reason),
+                Safe(code),
+                Safe(adapterId),
+                Safe(instanceId),
+                Safe(bridgeId),
+                Safe(sessionId),
+                bridgePid);
+            if (!string.IsNullOrWhiteSpace(extraDetail)) detail += "; " + extraDetail;
+            return detail;
+        }
+
+        private static string Safe(string value)
+        {
+            return string.IsNullOrWhiteSpace(value) ? "-" : value.Trim();
+        }
+
+        private static void WriteRaw(string eventName, string detail)
+        {
+            try
+            {
+                lock (Sync)
+                {
+                    string dir = ResolveLogDirectory();
+                    if (dir == null) return; // isolation fail-closed: never fall back to user log directory
+
+                    string logPath = Path.Combine(dir, LogFileName);
+                    string safeDetail = Sanitize(detail);
+                    string line = string.Format(
+                        "{0:O}\t{1}\tcat=PIL\tstatus=-\tcomponent=AddIn; pid={2}; {3}{4}",
+                        DateTime.UtcNow,
+                        Sanitize(eventName),
+                        CurrentProcessIdValue,
+                        safeDetail,
+                        Environment.NewLine);
+
+                    byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(line);
+                    try
+                    {
+                        if (_openStream == null || !string.Equals(_openStreamPath, logPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            CloseStreamSafe();
+                            Directory.CreateDirectory(dir);
+                            _openStream = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                            _openStreamPath = logPath;
+                        }
+                        if (_openStream.Length > MaxLogBytes)
+                        {
+                            _openStream.SetLength(0);
+                            _openStream.Seek(0, SeekOrigin.Begin);
+                        }
+                        _openStream.Write(bytes, 0, bytes.Length);
+                        _openStream.Flush();
+                    }
+                    catch
+                    {
+                        CloseStreamSafe();
+                    }
+                }
+            }
+            catch
+            {
+                // Never propagate logging failures to handshake, STA, or pipe loops.
+            }
+        }
+
+        private static void CloseStreamSafe()
+        {
+            try { if (_openStream != null) _openStream.Dispose(); } catch { }
+            _openStream = null;
+            _openStreamPath = null;
+        }
+
+        private static string Sanitize(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            string s = value.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Trim();
+            return s.Length > 300 ? s.Substring(0, 300) : s;
+        }
     }
 }

@@ -27,6 +27,7 @@ namespace SolidPilot.Pil.Bridge
                 else
                 {
                     Console.Error.WriteLine("[Bridge] invalid_args");
+                    BridgeDiagnostics.Write("bridge_process_exited", null, 2, "reason=ConfigurationFailure", "exitCode=2");
                     return 2;
                 }
             }
@@ -34,6 +35,7 @@ namespace SolidPilot.Pil.Bridge
             if (string.IsNullOrWhiteSpace(hostPipe) || string.IsNullOrWhiteSpace(addinPipe))
             {
                 Console.Error.WriteLine("[Bridge] invalid_pipe_name");
+                BridgeDiagnostics.Write("bridge_process_exited", null, 2, "reason=ConfigurationFailure", "exitCode=2");
                 return 2;
             }
 
@@ -53,15 +55,20 @@ namespace SolidPilot.Pil.Bridge
                 });
 
                 string bridgeInstanceId = Guid.NewGuid().ToString("D");
+                BridgeDiagnostics.Write("bridge_process_started", bridgeInstanceId, null, "reason=ProcessStarted", "state=Created");
                 var relay = new BridgeRelay(hostPipe, addinPipe, bridgeInstanceId);
 
                 try
                 {
-                    return await relay.RunAsync(stopCts.Token).ConfigureAwait(false);
+                    int exitCode = await relay.RunAsync(stopCts.Token).ConfigureAwait(false);
+                    string exitReason = string.IsNullOrWhiteSpace(relay.LastExitReason) ? "ProcessCompleted" : relay.LastExitReason;
+                    BridgeDiagnostics.Write("bridge_process_exited", bridgeInstanceId, exitCode, "reason=" + exitReason, "exitCode=" + exitCode + "; state=Exited");
+                    return exitCode;
                 }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine("[Bridge] fatal " + ex.GetType().Name);
+                    BridgeDiagnostics.Write("bridge_process_exited", bridgeInstanceId, 1, "reason=BridgeUnhandledFatalException", "exitCode=1; state=Exited");
                     return 1;
                 }
             }

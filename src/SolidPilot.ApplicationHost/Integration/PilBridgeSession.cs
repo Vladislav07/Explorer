@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using SolidPilot.ApplicationHost.Diagnostics;
 using SolidPilot.ApplicationHost.Integration;
 using SolidPilot.Contracts.Ipc;
 using SolidPilot.Contracts.Pil;
@@ -82,6 +83,8 @@ namespace SolidPilot.ApplicationHost.Integration
         private PilEndToEndEndpoint _endToEnd;
         private CancellationToken _hostShutdownToken;
         private CancellationTokenSource _registrationCts;
+        private int _reachedAuthenticated;
+        private int _reachedReady;
 
         public string SessionState { get { return Volatile.Read(ref _state); } private set { Volatile.Write(ref _state, value); } }
         public string HostSessionId { get; }
@@ -398,6 +401,7 @@ namespace SolidPilot.ApplicationHost.Integration
                 PilChallengePayload challenge = _handshakeService.BuildChallenge(hello, _handshakeContextId, out serverNonce);
                 _serverNonce = serverNonce;
                 await SendEnvelopeAsync(PilMessageCodec.Create(PilMessageTypes.PilChallenge, env.RequestId, challenge), CancellationToken.None).ConfigureAwait(false);
+                WriteSessionDiagnostic("pil_authentication_started", "PilHelloAccepted", null);
                 return true;
             }
             else
@@ -464,6 +468,8 @@ namespace SolidPilot.ApplicationHost.Integration
 
                 _endToEnd = PilEndToEndEndpoint.CreateForHost(keys.HostToAddInKey, keys.AddInToHostKey);
                 SessionState = PilConnectionStates.Authenticated;
+                Volatile.Write(ref _reachedAuthenticated, 1);
+                WriteSessionDiagnostic("pil_authenticated", "Authenticated", null);
                 return true;
             }
         }
@@ -630,6 +636,8 @@ namespace SolidPilot.ApplicationHost.Integration
             }
 
             SessionState = PilConnectionStates.Ready;
+            Volatile.Write(ref _reachedReady, 1);
+            WriteSessionDiagnostic("pil_ready_entered", "Ready", null);
             await SendEnvelopeAsync(PilMessageCodec.Create(PilMessageTypes.AdapterRegistrationResult, env.RequestId,
                 new AdapterRegistrationResultPayload
                 {
@@ -639,6 +647,7 @@ namespace SolidPilot.ApplicationHost.Integration
                     State = PilConnectionStates.Ready,
                     HostSessionId = HostSessionId
                 }), CancellationToken.None).ConfigureAwait(false);
+            WriteSessionDiagnostic("pil_registration_result_sent", "AdapterRegistrationResultSent", null);
             return true;
         }
 
@@ -986,6 +995,17 @@ namespace SolidPilot.ApplicationHost.Integration
             LastDisconnectReason = reason;
             SessionState = PilConnectionStates.Disconnected; // E.3 terminal state for this session attempt
 
+            // Diagnostic-only terminal outcome (once per session due to Interlocked guard above):
+            // mutually exclusive and never labels a post-Authentication failure as AuthenticationFailed
+            // or a pre-Ready loss as ReadyLost.
+            WriteSessionDiagnostic(
+                Volatile.Read(ref _reachedReady) == 1
+                    ? "pil_ready_lost"
+                    : (Volatile.Read(ref _reachedAuthenticated) == 1 ? "pil_session_lost_unready" : "pil_authentication_failed"),
+                LastDisconnectReason ?? "SessionEnded",
+                LastErrorCode);
+            DiagnosticLogger.FlushDiagnostics(2000);
+
             foreach (KeyValuePair<string, PendingOperation> kv in _pendingOperations)
             {
                 if (_pendingOperations.TryRemove(kv.Key, out PendingOperation pending))
@@ -1010,6 +1030,33 @@ namespace SolidPilot.ApplicationHost.Integration
             {
                 try { handler(this); } catch { }
             }
+        }
+
+        // Pure side-effect-only diagnostic helper: never mutates session fields, never throws, never logs secrets/nonces/proofs.
+        private void WriteSessionDiagnostic(string eventName, string reason, string code)
+        {
+            try
+            {
+                string detail = string.Format(
+                    "reason={0}; code={1}; adapterId={2}; instanceId={3}; bridgeId={4}; sessionId={5}; bridgePid={6}",
+                    SafeLogToken(reason),
+                    SafeLogToken(code),
+                    SafeLogToken(AdapterId),
+                    SafeLogToken(AdapterInstanceId),
+                    SafeLogToken(BridgeInstanceId),
+                    SafeLogToken(HostSessionId),
+                    ClientProcessId);
+                DiagnosticLogger.Write(eventName, "PIL", null, detail);
+            }
+            catch
+            {
+                // Diagnostics must never affect session behavior.
+            }
+        }
+
+        private static string SafeLogToken(string value)
+        {
+            return string.IsNullOrWhiteSpace(value) ? "-" : value.Trim();
         }
 
         private async Task SendEnvelopeAsync(IpcEnvelope envelope, CancellationToken callerToken)

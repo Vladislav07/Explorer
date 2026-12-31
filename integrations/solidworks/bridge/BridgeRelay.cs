@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -61,6 +63,13 @@ namespace SolidPilot.Pil.Bridge
 
         private string _state = StateCreated;
         private int _stoppedOnce;
+        private int _exitSummaryLogged;
+
+        // Pure diagnostic fields for the Bridge process exit record (never logged or derived from secrets/keys).
+        public string LastExitReason { get; private set; }
+        public string LastLostLeg { get; private set; }
+        public string LastExitEventKind { get; private set; }
+        public string LastExitReasonCode { get; private set; }
 
         public string BridgeInstanceId { get; }
         public string State => Volatile.Read(ref _state);
@@ -92,20 +101,32 @@ namespace SolidPilot.Pil.Bridge
             {
                 // Physical pipes first (bounded retry ONLY for channel establishment, D.2 step 2).
                 Volatile.Write(ref _state, StateConnectingToAddIn);
+                string connectStage = "T2";
+                BridgeDiagnostics.Write("bridge_connecting_addin", BridgeInstanceId, null, "reason=StateEntered", "state=ConnectingToAddIn; stage=T2");
                 try
                 {
                     // T2 physical connection first, then T1 so Host's PreAuth timer is not consumed while AddIn is unavailable.
                     await addinLink.ConnectWithRetryAsync(_connectTimeout, stopToken).ConfigureAwait(false);
+                    BridgeDiagnostics.Write("bridge_t2_connected", BridgeInstanceId, null, "reason=Connected", "leg=T2; state=ConnectingToAddIn");
+                    connectStage = "T1";
                     await hostLink.ConnectWithRetryAsync(_connectTimeout, stopToken).ConfigureAwait(false);
+                    BridgeDiagnostics.Write("bridge_t1_connected", BridgeInstanceId, null, "reason=Connected", "leg=T1; stage=done");
+                    connectStage = "done";
                 }
                 catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
                 {
+                    RecordExitSummaryOnce("Stop", "LinkClosing", "GracefulShutdown", "GracefulShutdown", connectStage, true);
                     CloseBoth(hostLink, addinLink);
                     Volatile.Write(ref _state, StateExited);
                     return 0;
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
+                    string startReason = ex is TimeoutException ? "ConnectionTimeout" : "StartupFailure";
+                    string failedLeg = string.Equals(connectStage, "T1", StringComparison.Ordinal)
+                        ? "Host"
+                        : (string.Equals(connectStage, "T2", StringComparison.Ordinal) ? "AddIn" : "Stop");
+                    RecordExitSummaryOnce(failedLeg, "StartupFailed", ex.GetType().Name, startReason, connectStage, false);
                     CloseBoth(hostLink, addinLink);
                     Volatile.Write(ref _state, StateExited);
                     return 2; // startup error (E.1 Exited non-zero on startup error)
@@ -113,12 +134,14 @@ namespace SolidPilot.Pil.Bridge
 
                 if (stopToken.IsCancellationRequested)
                 {
+                    RecordExitSummaryOnce("Stop", "LinkClosing", "GracefulShutdown", "GracefulShutdown", "done", true);
                     CloseBoth(hostLink, addinLink);
                     Volatile.Write(ref _state, StateExited);
                     return 0;
                 }
 
                 Volatile.Write(ref _state, StateRunning);
+                BridgeDiagnostics.Write("bridge_running", BridgeInstanceId, null, "reason=StateEntered", "state=Running");
 
                 using (var loopCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken))
                 {
@@ -175,8 +198,9 @@ namespace SolidPilot.Pil.Bridge
                     }
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                RecordExitSummaryOnce("Stop", "LinkLost", ex.GetType().Name, "TransportError", "run", false);
                 CloseBoth(hostLink, addinLink);
                 Volatile.Write(ref _state, StateExited);
                 return 2;
@@ -194,6 +218,13 @@ namespace SolidPilot.Pil.Bridge
             if (Interlocked.CompareExchange(ref _stoppedOnce, 1, 0) == 0)
             {
                 Volatile.Write(ref _state, StateStopping);
+                RecordExitSummaryOnce(
+                    exitInfo != null ? exitInfo.LostLeg : "Stop",
+                    exitInfo != null ? exitInfo.EventKind : null,
+                    exitInfo != null ? exitInfo.ReasonCode : null,
+                    MapPumpExitToSafeReason(exitInfo, loopCts != null && loopCts.IsCancellationRequested),
+                    "relay",
+                    exitInfo != null && exitInfo.AllowLinkNotice);
                 // Stop relaying immediately; send best-effort PilLinkEvent (1 s budget) only for link loss / graceful stop,
                 // never on protocol/whitelist refusal (those close pipes immediately, fail-closed).
                 if (exitInfo.AllowLinkNotice)
@@ -397,6 +428,210 @@ namespace SolidPilot.Pil.Bridge
         {
             try { a.Close(); } catch { }
             try { b.Close(); } catch { }
+        }
+
+        // Records terminal reason and original PumpExit fields EXACTLY ONCE per BridgeRelay instance.
+        private void RecordExitSummaryOnce(
+            string lostLeg,
+            string eventKind,
+            string reasonCode,
+            string normalizedReason,
+            string stage,
+            bool linkNotice)
+        {
+            try
+            {
+                if (Interlocked.CompareExchange(ref _exitSummaryLogged, 1, 0) != 0) return;
+
+                LastLostLeg = string.IsNullOrWhiteSpace(lostLeg) ? "-" : lostLeg;
+                LastExitEventKind = string.IsNullOrWhiteSpace(eventKind) ? "-" : eventKind;
+                LastExitReasonCode = string.IsNullOrWhiteSpace(reasonCode) ? "-" : reasonCode;
+                LastExitReason = string.IsNullOrWhiteSpace(normalizedReason) ? "-" : normalizedReason;
+
+                BridgeDiagnostics.Write("bridge_stopping", BridgeInstanceId, null, "reason=Stopping", "state=Stopping");
+                BridgeDiagnostics.Write(
+                    "bridge_exit_reason",
+                    BridgeInstanceId,
+                    null,
+                    "reason=" + LastExitReason,
+                    "lostLeg=" + LastLostLeg
+                        + "; eventKind=" + LastExitEventKind
+                        + "; reasonCode=" + LastExitReasonCode
+                        + "; stage=" + (string.IsNullOrWhiteSpace(stage) ? "-" : stage)
+                        + "; linkNotice=" + linkNotice.ToString().ToLowerInvariant());
+            }
+            catch
+            {
+                // Diagnostics never affect process exit codes or teardown.
+            }
+        }
+
+        private static readonly HashSet<string> WhitelistRefusalCodes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "AddInInvalidPreAuth",
+            "AddInPreAuthWhitelist",
+            "AddInBadProtectedEnvelope",
+            "AddInProtectedWhitelist",
+            "AddInUnprotectedPostHandshake",
+            "HostProtectedBeforeHandshakeDone",
+            "HostInvalidPreAuth",
+            "HostPreAuthWhitelist",
+            "HostUnprotectedPostHandshake",
+            "HostBadProtectedEnvelope",
+            "HostProtectedWhitelist"
+        };
+
+        private static string MapPumpExitToSafeReason(PumpExit info, bool externalStopCancelled)
+        {
+            if (info == null) return "TransportError";
+            string code = info.ReasonCode ?? string.Empty;
+
+            if (string.Equals(code, "AddInWriteFailed", StringComparison.Ordinal)) return "AddInWriteFailed";
+            if (string.Equals(code, "GracefulShutdown", StringComparison.Ordinal)
+                || (string.Equals(info.LostLeg, "Stop", StringComparison.Ordinal) && externalStopCancelled))
+            {
+                return "GracefulShutdown";
+            }
+            if (string.Equals(info.LostLeg, "Host", StringComparison.Ordinal) && string.Equals(code, "HostEof", StringComparison.Ordinal))
+                return "HostEof";
+            if (string.Equals(info.LostLeg, "AddIn", StringComparison.Ordinal) && string.Equals(code, "AddInEof", StringComparison.Ordinal))
+                return "AddInEof";
+            if (!info.AllowLinkNotice
+                && string.Equals(info.LostLeg, "Stop", StringComparison.Ordinal)
+                && WhitelistRefusalCodes.Contains(code))
+            {
+                return "ProtocolRefusal";
+            }
+            if (string.Equals(code, "TransportError", StringComparison.Ordinal)
+                || string.Equals(code, "HostPipeError", StringComparison.Ordinal)
+                || string.Equals(code, "AddInPipeError", StringComparison.Ordinal))
+            {
+                return "TransportError";
+            }
+
+            // Remaining existing safe ReasonCode values (e.g. Cancelled) are preserved as-is.
+            return string.IsNullOrWhiteSpace(code) ? "TransportError" : code;
+        }
+    }
+
+    /// <summary>
+    /// Bridge-local file diagnostics into bridge-diagnostics.log. Uses the exact same SOLIDPILOT_DIAGNOSTICS_DIR /
+    /// SOLIDPILOT_TEST_ISOLATION directory resolution rules as Host DiagnosticLogger and AddIn AddInDiagnostics.
+    /// Never writes secrets, keys, proofs, nonces or Payload content; never throws to caller.
+    /// </summary>
+    internal static class BridgeDiagnostics
+    {
+        private const string DiagnosticsDirEnvironmentVariable = "SOLIDPILOT_DIAGNOSTICS_DIR";
+        private const string TestIsolationEnvironmentVariable = "SOLIDPILOT_TEST_ISOLATION";
+        private const string LogFileName = "bridge-diagnostics.log";
+        private const long MaxLogBytes = 2 * 1024 * 1024;
+        private static readonly object Sync = new object();
+        private static FileStream _openStream;
+        private static string _openStreamPath;
+
+        public static string ResolveLogDirectory()
+        {
+            string overrideDir = Environment.GetEnvironmentVariable(DiagnosticsDirEnvironmentVariable);
+            if (overrideDir != null)
+            {
+                if (string.IsNullOrWhiteSpace(overrideDir)) return null;
+                try
+                {
+                    string full = Path.GetFullPath(overrideDir.Trim());
+                    return Path.IsPathRooted(full) ? full : null;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            if (string.Equals(Environment.GetEnvironmentVariable(TestIsolationEnvironmentVariable), "1", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SolidPilot",
+                "logs");
+        }
+
+        public static string CurrentLogPath
+        {
+            get
+            {
+                string dir = ResolveLogDirectory();
+                return dir == null ? null : Path.Combine(dir, LogFileName);
+            }
+        }
+
+        public static void Write(string eventName, string bridgeInstanceId, int? statusCode, string reasonAndCodeDetail, string extraDetail)
+        {
+            try
+            {
+                lock (Sync)
+                {
+                    string dir = ResolveLogDirectory();
+                    if (dir == null) return; // isolation fail-closed: no fallback to user directory
+
+                    string logPath = Path.Combine(dir, LogFileName);
+                    string detail = "bridgeId=" + (string.IsNullOrWhiteSpace(bridgeInstanceId) ? "-" : bridgeInstanceId);
+                    if (!string.IsNullOrWhiteSpace(reasonAndCodeDetail)) detail += "; " + reasonAndCodeDetail;
+                    if (!string.IsNullOrWhiteSpace(extraDetail)) detail += "; " + extraDetail;
+                    detail = Sanitize(detail);
+
+                    string line = string.Format(
+                        "{0:O}\t{1}\tcat=Bridge\tstatus={2}\tcomponent=Bridge; pid={3}; {4}{5}",
+                        DateTime.UtcNow,
+                        Sanitize(eventName),
+                        statusCode.HasValue ? statusCode.Value.ToString() : "-",
+                        Environment.ProcessId,
+                        detail,
+                        Environment.NewLine);
+
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(line);
+                    try
+                    {
+                        if (_openStream == null || !string.Equals(_openStreamPath, logPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            CloseStreamSafe();
+                            Directory.CreateDirectory(dir);
+                            _openStream = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                            _openStreamPath = logPath;
+                        }
+                        if (_openStream.Length > MaxLogBytes)
+                        {
+                            _openStream.SetLength(0);
+                            _openStream.Seek(0, SeekOrigin.Begin);
+                        }
+                        _openStream.Write(bytes, 0, bytes.Length);
+                        _openStream.Flush();
+                    }
+                    catch
+                    {
+                        CloseStreamSafe();
+                    }
+                }
+            }
+            catch
+            {
+                // Logging failures are completely isolated from Bridge transport and exit logic.
+            }
+        }
+
+        private static void CloseStreamSafe()
+        {
+            try { if (_openStream != null) _openStream.Dispose(); } catch { }
+            _openStream = null;
+            _openStreamPath = null;
+        }
+
+        private static string Sanitize(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            string s = value.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Trim();
+            return s.Length > 300 ? s.Substring(0, 300) : s;
         }
     }
 }

@@ -58,15 +58,61 @@ namespace Pil.G1.Contracts.Tests
 
             // G-3 DB safety guard: set SOLIDPILOT_DB_PATH to a brand-new temp file BEFORE any DB code runs,
             // never to the user's real DB. Every G-3 test uses its own verified %TEMP% GUID folder as well.
-            string userDbDefaultPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolidPilot", "solidpilot.db");
-            long? userDbLengthBefore = File.Exists(userDbDefaultPath) ? (long?)new FileInfo(userDbDefaultPath).Length : null;
-            DateTime? userDbLastWriteBefore = File.Exists(userDbDefaultPath) ? (DateTime?)File.GetLastWriteTimeUtc(userDbDefaultPath) : null;
+            // P-8.6 journal isolation guard: diagnostics directory MUST be explicitly supplied inside %TEMP%.
+            // If isolation is missing/invalid, the runner aborts before running ANY group (never falls back to user logs).
+            string tempRootFull = Path.GetFullPath(Path.GetTempPath());
+            string tempRootWithSep = tempRootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string userSolidPilotRootForStringCompareOnly = Path.GetFullPath(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolidPilot"));
 
-            string guardDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            string requestedDiagDir = Environment.GetEnvironmentVariable("SOLIDPILOT_DIAGNOSTICS_DIR");
+            string resolvedDiagDir = null;
+            try { resolvedDiagDir = string.IsNullOrWhiteSpace(requestedDiagDir) ? null : Path.GetFullPath(requestedDiagDir.Trim()); }
+            catch { resolvedDiagDir = null; }
+
+            bool diagDirInsideTemp = !string.IsNullOrEmpty(resolvedDiagDir)
+                && (resolvedDiagDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar)
+                    .StartsWith(tempRootWithSep, StringComparison.OrdinalIgnoreCase)
+                && !(resolvedDiagDir + Path.DirectorySeparatorChar)
+                    .StartsWith(userSolidPilotRootForStringCompareOnly + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+            if (!diagDirInsideTemp)
+            {
+                Console.Error.WriteLine("[P8.6 GUARD FAIL] SOLIDPILOT_DIAGNOSTICS_DIR must be explicitly set to a path inside %TEMP%. Tests NOT started.");
+                return 2;
+            }
+
+            string guardDir = Path.Combine(resolvedDiagDir, "isolated-db");
             string guardDbPath = Path.Combine(guardDir, "guard.db");
             string previousEnvDbPath = Environment.GetEnvironmentVariable("SOLIDPILOT_DB_PATH");
-            Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", guardDbPath);
+            try
+            {
+                Directory.CreateDirectory(resolvedDiagDir);
+                Directory.CreateDirectory(guardDir);
+                Environment.SetEnvironmentVariable("SOLIDPILOT_DIAGNOSTICS_DIR", resolvedDiagDir);
+                Environment.SetEnvironmentVariable("SOLIDPILOT_TEST_ISOLATION", "1");
+                Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", guardDbPath);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[P8.6 GUARD FAIL] Failed to configure isolated directories (" + ex.GetType().Name + "). Tests NOT started.");
+                return 2;
+            }
+
+            string resolvedLoggerLogPath = null;
+            try { resolvedLoggerLogPath = SolidPilot.ApplicationHost.Diagnostics.DiagnosticLogger.CurrentLogPath; } catch { }
+            if (string.IsNullOrWhiteSpace(resolvedLoggerLogPath)
+                || !Path.GetFullPath(Path.GetDirectoryName(resolvedLoggerLogPath)).Equals(
+                    Path.GetFullPath(resolvedDiagDir), StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine("[P8.6 GUARD FAIL] Host DiagnosticLogger.CurrentLogPath is outside isolated diag dir. Tests NOT started.");
+                return 2;
+            }
+
+            Console.WriteLine("[P8.6 ISOLATION OK] SOLIDPILOT_DIAGNOSTICS_DIR=" + resolvedDiagDir);
+            Console.WriteLine("[P8.6 ISOLATION OK] Host DiagnosticLogger.CurrentLogPath=" + resolvedLoggerLogPath);
+            Console.WriteLine("[P8.6 ISOLATION OK] Bridge and AddIn use the same SOLIDPILOT_DIAGNOSTICS_DIR; SOLIDPILOT_TEST_ISOLATION=1");
+            Console.WriteLine("[P8.6 ISOLATION OK] SOLIDPILOT_DB_PATH (guard)=" + guardDbPath);
 
             RunGroup("1. Registry and separation from UI IPC types", TestRegistryAndUiSeparation);
             RunGroup("2. PreAuth whitelist (IsPreAuthAllowed)", TestPreAuthWhitelist);
@@ -102,17 +148,25 @@ namespace Pil.G1.Contracts.Tests
             RunGroup("32. P-4.1 Pairing discovery, OS PID/image verification, PromptToken rules and pre-provisioning identity re-check", TestP41PairingDiscoveryAndTokenGroup);
             RunGroup("33. P-4.1 Pairing UI IPC integration, PairingUiPresenter, secret hygiene, regressions and WPF XAML checks", TestP41EndToEndUiIpcAndPresenterGroup);
 
-            // Restore environment and verify the user's real DB (if any) was never modified.
+            // Restore environment and verify isolation invariants without touching user DB metadata (Q7).
             Environment.SetEnvironmentVariable("SOLIDPILOT_DB_PATH", previousEnvDbPath);
             SqliteConnection.ClearAllPools();
-            RunTest("User default DB (%LOCALAPPDATA%\\SolidPilot\\solidpilot.db) was never modified during runner", () =>
+            RunTest("P-8.6 Test isolation guard: diagnostics and guard DB paths stayed strictly inside isolated %TEMP% root", () =>
             {
-                bool stillSame = userDbLengthBefore == null
-                    ? !File.Exists(userDbDefaultPath)
-                    : (File.Exists(userDbDefaultPath)
-                        && new FileInfo(userDbDefaultPath).Length == userDbLengthBefore.Value
-                        && File.GetLastWriteTimeUtc(userDbDefaultPath) == userDbLastWriteBefore.Value);
-                Check(stillSame, "Default user SQLite DB untouched (length and last-write UTC unchanged / still absent)");
+                string currentDiagEnv = Environment.GetEnvironmentVariable("SOLIDPILOT_DIAGNOSTICS_DIR");
+                Check(!string.IsNullOrWhiteSpace(currentDiagEnv)
+                    && Path.GetFullPath(currentDiagEnv).Equals(Path.GetFullPath(resolvedDiagDir), StringComparison.OrdinalIgnoreCase),
+                    "SOLIDPILOT_DIAGNOSTICS_DIR unchanged and inside explicit isolated %TEMP% directory");
+                Check(string.Equals(Environment.GetEnvironmentVariable("SOLIDPILOT_TEST_ISOLATION"), "1", StringComparison.Ordinal),
+                    "SOLIDPILOT_TEST_ISOLATION=1 preserved (prevents fallback to user log directory)");
+                string currentHostLog = SolidPilot.ApplicationHost.Diagnostics.DiagnosticLogger.CurrentLogPath;
+                Check(!string.IsNullOrWhiteSpace(currentHostLog)
+                    && Path.GetFullPath(currentHostLog).StartsWith(resolvedDiagDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+                    "DiagnosticLogger.CurrentLogPath remained inside isolated directory");
+                Check((Path.GetFullPath(guardDbPath) + Path.DirectorySeparatorChar)
+                    .StartsWith((resolvedDiagDir + Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)
+                    || Path.GetFullPath(guardDbPath).StartsWith(resolvedDiagDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+                    "Guard DB path is inside isolated directory");
             });
 
             Console.WriteLine("=====================================================");
