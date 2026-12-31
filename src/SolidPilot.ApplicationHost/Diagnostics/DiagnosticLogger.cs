@@ -94,6 +94,9 @@ namespace SolidPilot.ApplicationHost.Diagnostics
         // exception/finally handling on the real Write path. Production behavior is identical.
         private static UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
+        // Private thread-start delegate (default calls Thread.Start()). Not public API; enables deterministic startup-failure injection in tests.
+        private static Action<Thread> WriterThreadStarter = delegate(Thread t) { t.Start(); };
+
         private static long _enqueuedCount;
         private static long _completedCount;
         private static long _writtenCount;
@@ -197,6 +200,11 @@ namespace SolidPilot.ApplicationHost.Diagnostics
 
                 // Step 1: atomic attempt registration under lock(Sync) (linearization point).
                 long attemptSeq = RegisterAttempt();
+                if (attemptSeq < 0)
+                {
+                    // Attempt was registered and already closed with a sticky Failure outcome (writer start failed). Do not reprocess.
+                    return;
+                }
                 if (attemptSeq == 0)
                 {
                     // Bounded registration lock timeout: attempt NOT registered (no seq, not in OpenAttempts),
@@ -228,9 +236,19 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                 if (!lockTaken) return 0;
                 long attemptSeq = ++_lastRegisteredAttemptSeq;
                 OpenAttempts.Add(attemptSeq);
-                // Ensure background writer exists from attempt registration itself: a registered attempt that
-                // later times out on TryEnqueueRegistered and defers its outcome must still be drained by WriterLoop.
-                EnsureWriterStartedLocked();
+                bool writerOk;
+                try { writerOk = EnsureWriterStartedLocked(); }
+                catch { writerOk = false; }
+
+                if (!writerOk)
+                {
+                    // Writer failed to start: attempt is already registered (has sequence number and is in OpenAttempts),
+                    // and we ALREADY hold lock(Sync). Close it immediately as exactly one Failure outcome (no lost attempt,
+                    // no open-attempt leak) and signal boundary. Return -1 so Write does not double-count or enqueue it.
+                    CompleteAttemptLocked(attemptSeq, AttemptOutcome.WriteError);
+                    Monitor.PulseAll(Sync);
+                    return -1;
+                }
                 return attemptSeq;
             }
             catch
@@ -293,7 +311,14 @@ namespace SolidPilot.ApplicationHost.Diagnostics
                     return false;
                 }
 
-                EnsureWriterStartedLocked();
+                if (!EnsureWriterStartedLocked())
+                {
+                    // Writer could not be started while Sync is held: close this attempt as Failure immediately (never queue for a missing writer).
+                    CompleteAttemptLocked(attemptSeq, AttemptOutcome.WriteError);
+                    Monitor.PulseAll(Sync);
+                    return false;
+                }
+
                 if (PendingLines.Count >= MaxQueueCapacity)
                 {
                     CompleteAttemptLocked(attemptSeq, AttemptOutcome.Dropped);
@@ -490,17 +515,44 @@ namespace SolidPilot.ApplicationHost.Diagnostics
             return FlushDiagnosticsResult.Success;
         }
 
-        private static void EnsureWriterStartedLocked()
+        // MUST be called under lock(Sync). Returns true iff writer thread is started and alive after the call.
+        // P-8.6.4.2: _writerStarted and _writerThread are set ONLY after successful thread start; any startup exception
+        // rolls back to (_writerStarted = false, _writerThread = null) so a later Write can retry starting the writer.
+        // Never starts a second concurrent writer while an existing writer thread is alive. Queue and PendingAttemptCloses
+        // are never cleared here (their items survive a failed start and are processed once a writer starts).
+        private static bool EnsureWriterStartedLocked()
         {
-            if (_writerStarted) return;
-            _writerStarted = true;
-            var t = new Thread(WriterLoop)
+            if (_writerStarted)
             {
-                IsBackground = true,
-                Name = "SolidPilot.DiagnosticLogger.Writer"
-            };
-            _writerThread = t;
-            t.Start();
+                Thread existing = _writerThread;
+                if (existing != null && existing.IsAlive) return true;
+                // Flag claimed started but thread is not alive -> normalize inconsistent state before retry.
+                _writerStarted = false;
+                _writerThread = null;
+            }
+
+            Thread t;
+            try
+            {
+                t = new Thread(WriterLoop)
+                {
+                    IsBackground = true,
+                    Name = "SolidPilot.DiagnosticLogger.Writer"
+                };
+
+                Action<Thread> starter = WriterThreadStarter;
+                starter(t); // default: Thread.Start() -> throws on startup failure
+
+                _writerThread = t;
+                _writerStarted = true;
+                return true;
+            }
+            catch
+            {
+                _writerStarted = false;
+                _writerThread = null;
+                return false;
+            }
         }
 
         private static void WriterLoop()
